@@ -14,6 +14,22 @@ android {
         versionName '1.0'
     }
 
+    // One fixed key, so every new build installs as an update over the old one
+    signingConfigs {
+        debug {
+            storeFile file('hush.keystore')
+            storePassword 'hushhush'
+            keyAlias 'hush'
+            keyPassword 'hushhush'
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

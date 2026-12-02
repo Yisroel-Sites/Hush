@@ -1,8 +1,10 @@
 package com.yisroel.hush;
 
 import android.app.Activity;
+import android.app.ActivityOptions;
 import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -10,9 +12,12 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Typeface;
-import android.graphics.drawable.ColorDrawable;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -20,42 +25,51 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.TypedValue;
+import android.view.DragEvent;
 import android.view.Gravity;
+import android.view.Menu;
+import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewGroup;
+import android.view.ViewConfiguration;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
-import android.widget.BaseAdapter;
 import android.widget.EditText;
-import android.widget.GridView;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.text.DateFormat;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
-import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
- * Hush: a home screen that lets you hide apps behind a PIN.
- * Long-press any app to hide it. Long-press the clock to open the hidden vault.
+ * Hush: a One UI-style home screen that can hide apps (gone) or make them
+ * invisible (keep their spot, show nothing). Hidden apps live behind a PIN.
  */
 public class MainActivity extends Activity {
+
+    // ---------- Data ----------
 
     static class App {
         String label;
@@ -64,33 +78,74 @@ public class MainActivity extends Activity {
         String key() { return cn.flattenToString(); }
     }
 
+    static class DragInfo {
+        Item item;        // when moving something already on Home
+        String key;       // when dragging an app from Apps or from a folder
+        boolean fromDrawer;
+        Item fromFolder;
+        View source;
+    }
+
     private static final String PREFS = "hush";
     private static final String KEY_PIN = "pin";
     private static final String KEY_HIDDEN = "hidden";
     private static final String KEY_INVISIBLE = "invisible";
 
     private SharedPreferences prefs;
-    private final List<App> all = new ArrayList<>();
-    private final List<App> shown = new ArrayList<>();
-    private AppAdapter adapter;
-    private TextView clock, date;
-    private EditText search;
-    private GridView grid;
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Map<String, App> apps = new HashMap<>();
+    private final List<App> sorted = new ArrayList<>();
+    private boolean loaded, pinPrompted, inFront;
+
+    private final List<Item> items = new ArrayList<>();
+    private int cols, rows, pages;
+    private boolean tablet;
+    private int iconPx, slop;
+
+    // ---------- Views ----------
+
+    private FrameLayout root;
+    private LinearLayout homeLayer, homeDots, editBar;
+    private PagedView homePager;
+    private CellGrid dock;
+    private boolean editMode;
+
+    private FrameLayout drawerLayer;
+    private LinearLayout drawerContent, drawerDots;
+    private EditText drawerSearch;
+    private PagedView drawerPager;
+    private CellGrid searchGrid;
+    private boolean drawerOpen;
+
+    private FrameLayout folderLayer;
+    private Item openFolder;
+    private EditText folderTitle;
+
+    private DragInfo dragging;
+    private Runnable flip;
 
     private final BroadcastReceiver pkgReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) { loadApps(); }
     };
-    private final BroadcastReceiver timeReceiver = new BroadcastReceiver() {
-        @Override public void onReceive(Context c, Intent i) { updateClock(); }
-    };
 
-    // ---------- Setup ----------
+    // =====================================================================
+    // Lifecycle
+    // =====================================================================
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        tablet = getResources().getConfiguration().smallestScreenWidthDp >= 600;
+        iconPx = dp(tablet ? 60 : 54);
+        slop = ViewConfiguration.get(this).getScaledTouchSlop();
+
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+
+        loadLayout();
         buildUi();
 
         IntentFilter pf = new IntentFilter();
@@ -98,193 +153,159 @@ public class MainActivity extends Activity {
         pf.addAction(Intent.ACTION_PACKAGE_REMOVED);
         pf.addAction(Intent.ACTION_PACKAGE_CHANGED);
         pf.addDataScheme("package");
-        register(pkgReceiver, pf);
-
-        IntentFilter tf = new IntentFilter();
-        tf.addAction(Intent.ACTION_TIME_TICK);
-        tf.addAction(Intent.ACTION_TIME_CHANGED);
-        tf.addAction(Intent.ACTION_TIMEZONE_CHANGED);
-        register(timeReceiver, tf);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(pkgReceiver, pf, Context.RECEIVER_EXPORTED);
+        else registerReceiver(pkgReceiver, pf);
 
         loadApps();
-        if (!prefs.contains(KEY_PIN)) ui.post(() -> setPinDialog(true));
-    }
-
-    private void register(BroadcastReceiver r, IntentFilter f) {
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(r, f, Context.RECEIVER_EXPORTED);
-        else registerReceiver(r, f);
     }
 
     @Override
     protected void onDestroy() {
         try { unregisterReceiver(pkgReceiver); } catch (Exception ignored) {}
-        try { unregisterReceiver(timeReceiver); } catch (Exception ignored) {}
         super.onDestroy();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        updateClock();
-        applyFilter();
+        inFront = true;
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        inFront = false;
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        // Home button pressed while already on Hush: reset to a clean screen
-        resetHome();
+        boolean wasHome = inFront;
+        if (openFolder != null) closeFolder();
+        else if (drawerOpen) closeDrawer(wasHome);
+        else if (editMode) exitEditMode();
+        else if (wasHome) homePager.setPage(0, true);
     }
 
     @Override
     public void onBackPressed() {
-        // A home screen has nowhere to go "back" to
-        resetHome();
+        if (openFolder != null) closeFolder();
+        else if (drawerOpen) closeDrawer(true);
+        else if (editMode) exitEditMode();
     }
 
-    private void resetHome() {
-        if (search != null) {
-            search.setText("");
-            search.clearFocus();
-            hideKeyboard();
-        }
-        if (grid != null) grid.smoothScrollToPosition(0);
-    }
-
-    // ---------- UI ----------
+    // =====================================================================
+    // Small helpers
+    // =====================================================================
 
     private int dp(float v) {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
     }
 
-    private void shadow(TextView t) {
-        t.setShadowLayer(6f, 0f, 1f, 0xAA000000);
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
     }
 
-    private void buildUi() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setFitsSystemWindows(true);
-        root.setPadding(dp(16), dp(24), dp(16), 0);
-
-        clock = new TextView(this);
-        clock.setTextColor(Color.WHITE);
-        clock.setTextSize(TypedValue.COMPLEX_UNIT_SP, 60);
-        clock.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
-        clock.setGravity(Gravity.CENTER_HORIZONTAL);
-        shadow(clock);
-        // The secret door: long-press the clock
-        clock.setOnLongClickListener(v -> { askPin(this::openVault); return true; });
-        root.addView(clock, new LinearLayout.LayoutParams(-1, -2));
-
-        date = new TextView(this);
-        date.setTextColor(Color.WHITE);
-        date.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        date.setGravity(Gravity.CENTER_HORIZONTAL);
-        shadow(date);
-        root.addView(date, new LinearLayout.LayoutParams(-1, -2));
-
-        search = new EditText(this);
-        search.setHint("Search apps");
-        search.setHintTextColor(0xCCFFFFFF);
-        search.setTextColor(Color.WHITE);
-        search.setSingleLine(true);
-        search.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        search.setPadding(dp(18), dp(12), dp(18), dp(12));
-        GradientDrawable pill = new GradientDrawable();
-        pill.setColor(0x55000000);
-        pill.setCornerRadius(dp(28));
-        search.setBackground(pill);
-        search.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
-            public void onTextChanged(CharSequence s, int a, int b, int c) { applyFilter(); }
-            public void afterTextChanged(Editable s) {}
-        });
-        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(-1, -2);
-        sp.setMargins(dp(8), dp(20), dp(8), dp(16));
-        root.addView(search, sp);
-
-        grid = new GridView(this);
-        grid.setNumColumns(GridView.AUTO_FIT);
-        grid.setColumnWidth(dp(88));
-        grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
-        grid.setVerticalSpacing(dp(18));
-        grid.setSelector(new ColorDrawable(Color.TRANSPARENT));
-        grid.setClipToPadding(false);
-        grid.setPadding(0, 0, 0, dp(24));
-        adapter = new AppAdapter();
-        grid.setAdapter(adapter);
-        grid.setOnItemClickListener((p, v, pos, id) -> launch(shown.get(pos)));
-        grid.setOnItemLongClickListener((p, v, pos, id) -> {
-            App a = shown.get(pos);
-            // An invisible app's menu would show its name, so it's behind the PIN
-            if (invisibleSet().contains(a.key())) askPin(() -> invisibleMenu(a));
-            else appMenu(a);
-            return true;
-        });
-        root.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1f));
-
-        setContentView(root);
+    private Drawable copy(Drawable d) {
+        if (d == null) return null;
+        Drawable.ConstantState cs = d.getConstantState();
+        return cs != null ? cs.newDrawable(getResources()).mutate() : d;
     }
 
-    private void updateClock() {
-        if (clock == null) return;
-        Date now = new Date();
-        clock.setText(DateFormat.getTimeInstance(DateFormat.SHORT).format(now));
-        date.setText(new SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(now));
+    private GradientDrawable rounded(int color, float radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(radiusDp));
+        return g;
     }
 
     private void hideKeyboard() {
         InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-        if (imm != null && search != null) imm.hideSoftInputFromWindow(search.getWindowToken(), 0);
+        if (imm != null) imm.hideSoftInputFromWindow(root.getWindowToken(), 0);
     }
 
-    class AppAdapter extends BaseAdapter {
-        @Override public int getCount() { return shown.size(); }
-        @Override public Object getItem(int p) { return shown.get(p); }
-        @Override public long getItemId(int p) { return p; }
+    private Set<String> getSet(String k) {
+        return new HashSet<>(prefs.getStringSet(k, new HashSet<>()));
+    }
 
-        @Override
-        public View getView(int pos, View convert, ViewGroup parent) {
-            LinearLayout cell;
-            ImageView icon;
-            TextView label;
-            if (convert == null) {
-                cell = new LinearLayout(MainActivity.this);
-                cell.setOrientation(LinearLayout.VERTICAL);
-                cell.setGravity(Gravity.CENTER_HORIZONTAL);
-                icon = new ImageView(MainActivity.this);
-                cell.addView(icon, new LinearLayout.LayoutParams(dp(54), dp(54)));
-                label = new TextView(MainActivity.this);
-                label.setTextColor(Color.WHITE);
-                label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-                label.setGravity(Gravity.CENTER_HORIZONTAL);
-                label.setSingleLine(true);
-                label.setEllipsize(TextUtils.TruncateAt.END);
-                label.setPadding(dp(2), dp(6), dp(2), 0);
-                shadow(label);
-                cell.addView(label, new LinearLayout.LayoutParams(-1, -2));
-                cell.setTag(new Object[]{icon, label});
+    private void putSet(String k, Set<String> s) {
+        prefs.edit().putStringSet(k, s).apply();
+    }
+
+    private boolean isHidden(String key) { return getSet(KEY_HIDDEN).contains(key); }
+    private boolean isInvisible(String key) { return getSet(KEY_INVISIBLE).contains(key); }
+
+    // =====================================================================
+    // Layout storage
+    // =====================================================================
+
+    private void loadLayout() {
+        cols = prefs.getInt("cols", tablet ? 6 : 4);
+        rows = prefs.getInt("rows", tablet ? 5 : 6);
+        pages = Math.max(1, prefs.getInt("pages", 1));
+        items.clear();
+        String s = prefs.getString("layout", null);
+        if (s == null) return;
+        try {
+            JSONArray a = new JSONArray(s);
+            for (int i = 0; i < a.length(); i++) items.add(Item.fromJson(a.getJSONObject(i)));
+        } catch (Exception ignored) {}
+    }
+
+    private void saveLayout() {
+        JSONArray a = new JSONArray();
+        try {
+            for (Item it : items) a.put(it.toJson());
+        } catch (Exception ignored) {}
+        prefs.edit()
+                .putString("layout", a.toString())
+                .putInt("pages", pages)
+                .putInt("cols", cols)
+                .putInt("rows", rows)
+                .apply();
+    }
+
+    private Item itemAt(int page, int row, int col) {
+        for (Item it : items) if (it.page == page && it.row == row && it.col == col) return it;
+        return null;
+    }
+
+    private int[] firstEmpty() {
+        for (int p = 0; p < pages; p++)
+            for (int r = 0; r < rows; r++)
+                for (int c = 0; c < cols; c++)
+                    if (itemAt(p, r, c) == null) return new int[]{p, r, c};
+        pages++;
+        return new int[]{pages - 1, 0, 0};
+    }
+
+    /** Drops uninstalled/hidden apps and tidies folders (1 app = no folder). */
+    private void normalize() {
+        Set<String> hidden = getSet(KEY_HIDDEN);
+        for (Item it : new ArrayList<>(items)) {
+            if (it.folder) {
+                List<String> keep = new ArrayList<>();
+                for (String k : it.apps) {
+                    if (hidden.contains(k)) continue;
+                    if (loaded && !apps.containsKey(k)) continue;
+                    if (!keep.contains(k)) keep.add(k);
+                }
+                it.apps = keep;
+                if (keep.isEmpty()) items.remove(it);
+                else if (keep.size() == 1) {
+                    it.folder = false;
+                    it.key = keep.get(0);
+                    it.apps = new ArrayList<>();
+                }
             } else {
-                cell = (LinearLayout) convert;
+                if (hidden.contains(it.key) || (loaded && !apps.containsKey(it.key))) items.remove(it);
             }
-            Object[] h = (Object[]) cell.getTag();
-            icon = (ImageView) h[0];
-            label = (TextView) h[1];
-            App a = shown.get(pos);
-            if (invisibleSet().contains(a.key())) {
-                // Keeps its spot, shows nothing
-                icon.setImageDrawable(null);
-                label.setText(" ");
-            } else {
-                icon.setImageDrawable(a.icon);
-                label.setText(a.label);
-            }
-            return cell;
         }
     }
 
-    // ---------- Apps ----------
+    // =====================================================================
+    // Apps
+    // =====================================================================
 
     private void loadApps() {
         new Thread(() -> {
@@ -304,70 +325,88 @@ public class MainActivity extends Activity {
             }
             Collections.sort(list, (x, y) -> x.label.compareToIgnoreCase(y.label));
             ui.post(() -> {
-                all.clear();
-                all.addAll(list);
-                applyFilter();
+                apps.clear();
+                sorted.clear();
+                for (App a : list) apps.put(a.key(), a);
+                sorted.addAll(list);
+                loaded = true;
+                if (!prefs.contains("layout")) seedLayout();
+                normalize();
+                saveLayout();
+                renderAll();
+                if (!prefs.contains(KEY_PIN) && !pinPrompted) {
+                    pinPrompted = true;
+                    setPinDialog(true);
+                }
             });
         }).start();
     }
 
-    private Set<String> hiddenSet() {
-        return new HashSet<>(prefs.getStringSet(KEY_HIDDEN, new HashSet<>()));
+    private String pkgFor(Intent i) {
+        try {
+            ResolveInfo ri = getPackageManager().resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY);
+            if (ri != null && ri.activityInfo != null && !"android".equals(ri.activityInfo.packageName))
+                return ri.activityInfo.packageName;
+        } catch (Exception ignored) {}
+        return null;
     }
 
-    private void saveHidden(Set<String> s) {
-        prefs.edit().putStringSet(KEY_HIDDEN, s).apply();
+    private String keyForPkg(String pkg) {
+        if (pkg == null) return null;
+        for (App a : sorted) if (a.cn.getPackageName().equals(pkg)) return a.key();
+        return null;
     }
 
-    private Set<String> invisibleSet() {
-        return new HashSet<>(prefs.getStringSet(KEY_INVISIBLE, new HashSet<>()));
-    }
-
-    private void saveInvisible(Set<String> s) {
-        prefs.edit().putStringSet(KEY_INVISIBLE, s).apply();
-    }
-
-    /** Puts an app back to normal: visible, with its icon and name. */
-    private void restore(App a) {
-        Set<String> h = hiddenSet();
-        h.remove(a.key());
-        saveHidden(h);
-        Set<String> inv = invisibleSet();
-        inv.remove(a.key());
-        saveInvisible(inv);
-        applyFilter();
-    }
-
-    private void applyFilter() {
-        if (adapter == null) return;
-        Set<String> hidden = hiddenSet();
-        Set<String> invisible = invisibleSet();
-        String q = search == null ? "" : search.getText().toString().trim().toLowerCase(Locale.getDefault());
-        shown.clear();
-        for (App a : all) {
-            if (hidden.contains(a.key())) continue;
-            // Invisible apps never show up in search (a blank result would give them away)
-            if (!q.isEmpty() && invisible.contains(a.key())) continue;
-            if (!q.isEmpty() && !a.label.toLowerCase(Locale.getDefault()).contains(q)) continue;
-            shown.add(a);
+    /** First-run layout, like a fresh Samsung: dock basics + a Google folder. */
+    private void seedLayout() {
+        items.clear();
+        pages = 1;
+        List<String> dockKeys = new ArrayList<>();
+        Intent[] roles = {
+                new Intent(Intent.ACTION_DIAL),
+                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MESSAGING),
+                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER),
+                new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA),
+                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY)
+        };
+        for (Intent r : roles) {
+            String k = keyForPkg(pkgFor(r));
+            if (k != null && !dockKeys.contains(k) && dockKeys.size() < cols) dockKeys.add(k);
         }
-        adapter.notifyDataSetChanged();
+        for (int i = 0; i < dockKeys.size(); i++) items.add(Item.app(dockKeys.get(i), Item.DOCK, 0, i));
+
+        List<String> google = new ArrayList<>();
+        for (App a : sorted) {
+            String p = a.cn.getPackageName();
+            if ((p.startsWith("com.google.android.") || p.equals("com.android.chrome"))
+                    && !dockKeys.contains(a.key()) && google.size() < 16) google.add(a.key());
+        }
+        int c = 0;
+        if (google.size() >= 2) items.add(Item.folder("Google", google, 0, 0, c++));
+        for (String p : new String[]{"com.android.vending", "com.sec.android.app.samsungapps", "com.android.settings"}) {
+            String k = keyForPkg(p);
+            if (k != null && !dockKeys.contains(k) && c < cols) items.add(Item.app(k, 0, 0, c++));
+        }
     }
 
-    private void launch(App a) {
+    private void launch(App a, View from) {
         Intent i = new Intent(Intent.ACTION_MAIN);
         i.addCategory(Intent.CATEGORY_LAUNCHER);
         i.setComponent(a.cn);
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        Bundle opts = null;
         try {
-            startActivity(i);
+            if (from != null && from.getWidth() > 0)
+                opts = ActivityOptions.makeClipRevealAnimation(from, 0, 0, from.getWidth(), from.getHeight()).toBundle();
+        } catch (Exception ignored) {}
+        try {
+            startActivity(i, opts);
         } catch (Exception e) {
-            Toast.makeText(this, "Couldn't open " + a.label, Toast.LENGTH_SHORT).show();
+            toast("Couldn't open " + a.label);
         }
-        resetHome();
     }
 
-    private void openAppInfo(App a) {
+    private void appInfo(App a) {
         try {
             Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.parse("package:" + a.cn.getPackageName()));
@@ -376,55 +415,875 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
-    private void appMenu(App a) {
-        new AlertDialog.Builder(this)
-                .setTitle(a.label)
-                .setItems(new String[]{
-                        "Hide this app (remove from screen)",
-                        "Make invisible (keeps its spot)",
-                        "App info"}, (d, which) -> {
-                    if (which == 2) { openAppInfo(a); return; }
-                    if (!prefs.contains(KEY_PIN)) { setPinDialog(true); return; }
-                    if (which == 0) {
-                        Set<String> h = hiddenSet();
-                        h.add(a.key());
-                        saveHidden(h);
-                        applyFilter();
-                        Toast.makeText(this, a.label + " is hidden. Long-press the clock to find it.",
-                                Toast.LENGTH_LONG).show();
-                    } else {
-                        Set<String> inv = invisibleSet();
-                        inv.add(a.key());
-                        saveInvisible(inv);
-                        applyFilter();
-                        Toast.makeText(this, a.label + " is invisible. Tap its empty spot to open it.",
-                                Toast.LENGTH_LONG).show();
-                    }
-                })
-                .show();
+    private void expandNotifications() {
+        try {
+            Object sb = getSystemService("statusbar");
+            Class.forName("android.app.StatusBarManager").getMethod("expandNotificationsPanel").invoke(sb);
+        } catch (Exception ignored) {}
     }
 
-    private void invisibleMenu(App a) {
+    private void openWallpaper() {
+        try {
+            startActivity(Intent.createChooser(new Intent(Intent.ACTION_SET_WALLPAPER), "Wallpaper"));
+        } catch (Exception e) {
+            toast("Couldn't open wallpaper settings");
+        }
+    }
+
+    private void openHomeSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_HOME_SETTINGS));
+        } catch (Exception e) {
+            try { startActivity(new Intent(Settings.ACTION_SETTINGS)); } catch (Exception ignored) {}
+        }
+    }
+
+    // =====================================================================
+    // UI building
+    // =====================================================================
+
+    private void buildUi() {
+        root = new FrameLayout(this);
+
+        // ----- Home -----
+        homeLayer = new LinearLayout(this);
+        homeLayer.setOrientation(LinearLayout.VERTICAL);
+
+        homePager = new PagedView(this);
+        homePager.setListener(new PagedView.Listener() {
+            @Override public void onPageChanged(int p) { updateDots(homeDots, p, homePager.getChildCount()); }
+            @Override public void onSwipeUp() { if (!editMode) openDrawer(); }
+            @Override public void onSwipeDown() { if (!editMode) expandNotifications(); }
+        });
+        homeLayer.addView(homePager, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        homeDots = new LinearLayout(this);
+        homeDots.setGravity(Gravity.CENTER);
+        homeLayer.addView(homeDots, new LinearLayout.LayoutParams(-1, dp(22)));
+
+        dock = new CellGrid(this, cols, 1);
+        homeLayer.addView(dock, new LinearLayout.LayoutParams(-1, iconPx + dp(28)));
+
+        root.addView(homeLayer, new FrameLayout.LayoutParams(-1, -1));
+
+        // ----- Edit bar (long-press empty space) -----
+        editBar = new LinearLayout(this);
+        editBar.setOrientation(LinearLayout.HORIZONTAL);
+        editBar.setBackground(rounded(0xE61C1C1E, 28));
+        editBar.setPadding(dp(8), dp(4), dp(8), dp(4));
+        editBar.addView(editButton("Wallpapers", this::openWallpaper));
+        editBar.addView(editButton("Add page", this::addPage));
+        editBar.addView(editButton("Delete page", this::deletePage));
+        editBar.addView(editButton("Settings", this::settingsMenu));
+        editBar.setVisibility(View.GONE);
+        root.addView(editBar, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+
+        // ----- Apps screen (swipe up) -----
+        drawerLayer = new FrameLayout(this);
+        drawerLayer.setBackgroundColor(0xE6141418);
+        drawerLayer.setClickable(true);
+        drawerContent = new LinearLayout(this);
+        drawerContent.setOrientation(LinearLayout.VERTICAL);
+
+        drawerSearch = new EditText(this);
+        drawerSearch.setHint("Search");
+        drawerSearch.setHintTextColor(0xB3FFFFFF);
+        drawerSearch.setTextColor(Color.WHITE);
+        drawerSearch.setSingleLine(true);
+        drawerSearch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        drawerSearch.setPadding(dp(22), dp(12), dp(22), dp(12));
+        drawerSearch.setBackground(rounded(0x33FFFFFF, 26));
+        drawerSearch.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) { renderSearch(); }
+            public void afterTextChanged(Editable s) {}
+        });
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(-1, -2);
+        sp.setMargins(dp(tablet ? 120 : 16), dp(8), dp(tablet ? 120 : 16), dp(20));
+        drawerContent.addView(drawerSearch, sp);
+
+        drawerPager = new PagedView(this);
+        drawerPager.setListener(new PagedView.Listener() {
+            @Override public void onPageChanged(int p) { updateDots(drawerDots, p, drawerPager.getChildCount()); }
+            @Override public void onSwipeUp() {}
+            @Override public void onSwipeDown() { closeDrawer(true); }
+        });
+        drawerContent.addView(drawerPager, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        searchGrid = new CellGrid(this, cols, rows);
+        searchGrid.setVisibility(View.GONE);
+        drawerContent.addView(searchGrid, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        drawerDots = new LinearLayout(this);
+        drawerDots.setGravity(Gravity.CENTER);
+        drawerContent.addView(drawerDots, new LinearLayout.LayoutParams(-1, dp(28)));
+
+        drawerLayer.addView(drawerContent, new FrameLayout.LayoutParams(-1, -1));
+        drawerLayer.setVisibility(View.GONE);
+        root.addView(drawerLayer, new FrameLayout.LayoutParams(-1, -1));
+
+        // ----- Open folder overlay -----
+        folderLayer = new FrameLayout(this);
+        folderLayer.setBackgroundColor(0x66000000);
+        folderLayer.setOnClickListener(v -> closeFolder());
+        folderLayer.setVisibility(View.GONE);
+        root.addView(folderLayer, new FrameLayout.LayoutParams(-1, -1));
+
+        // Keep content clear of the status bar and navigation bar
+        root.setOnApplyWindowInsetsListener((v, in) -> {
+            int l = in.getSystemWindowInsetLeft(), t = in.getSystemWindowInsetTop();
+            int r = in.getSystemWindowInsetRight(), b = in.getSystemWindowInsetBottom();
+            homeLayer.setPadding(l + dp(10), t + dp(10), r + dp(10), b + dp(6));
+            drawerContent.setPadding(l + dp(10), t + dp(16), r + dp(10), b + dp(8));
+            FrameLayout.LayoutParams ep = (FrameLayout.LayoutParams) editBar.getLayoutParams();
+            ep.bottomMargin = b + dp(28);
+            editBar.setLayoutParams(ep);
+            return in.consumeSystemWindowInsets();
+        });
+
+        setContentView(root);
+    }
+
+    private TextView editButton(String text, Runnable action) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setPadding(dp(16), dp(12), dp(16), dp(12));
+        t.setOnClickListener(v -> action.run());
+        return t;
+    }
+
+    private void updateDots(LinearLayout row, int current, int count) {
+        if (row == null) return;
+        row.removeAllViews();
+        if (count <= 1) return;
+        for (int i = 0; i < count; i++) {
+            View d = new View(this);
+            GradientDrawable g = new GradientDrawable();
+            g.setShape(GradientDrawable.OVAL);
+            g.setColor(i == current ? Color.WHITE : 0x80FFFFFF);
+            d.setBackground(g);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(7), dp(7));
+            lp.setMargins(dp(4), 0, dp(4), 0);
+            row.addView(d, lp);
+        }
+    }
+
+    private TextView label(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, tablet ? 13 : 12);
+        t.setSingleLine(true);
+        t.setEllipsize(TextUtils.TruncateAt.END);
+        t.setMaxWidth(dp(tablet ? 104 : 84));
+        t.setGravity(Gravity.CENTER_HORIZONTAL);
+        t.setPadding(dp(2), dp(6), dp(2), 0);
+        t.setShadowLayer(8f, 0f, 2f, 0xCC000000);
+        return t;
+    }
+
+    /** Icon + name. Invisible apps get an empty spot of the same size. */
+    private LinearLayout iconView(Drawable icon, String text, boolean invisible, boolean showLabel) {
+        LinearLayout v = new LinearLayout(this);
+        v.setOrientation(LinearLayout.VERTICAL);
+        v.setGravity(Gravity.CENTER_HORIZONTAL);
+        v.setPadding(dp(4), dp(4), dp(4), dp(4));
+        ImageView iv = new ImageView(this);
+        if (!invisible) iv.setImageDrawable(icon);
+        v.addView(iv, new LinearLayout.LayoutParams(iconPx, iconPx));
+        if (showLabel) v.addView(label(invisible ? " " : text), new LinearLayout.LayoutParams(-2, -2));
+        return v;
+    }
+
+    private Drawable folderIcon(Item f) {
+        Bitmap bm = Bitmap.createBitmap(iconPx, iconPx, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bm);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setColor(0x66FFFFFF);
+        c.drawRoundRect(new RectF(0, 0, iconPx, iconPx), iconPx * 0.32f, iconPx * 0.32f, p);
+        Set<String> inv = getSet(KEY_INVISIBLE);
+        float pad = iconPx * 0.15f, gap = iconPx * 0.07f, s = (iconPx - 2 * pad - gap) / 2f;
+        int n = 0;
+        for (String k : f.apps) {
+            if (n >= 4) break;
+            App a = apps.get(k);
+            if (a == null || inv.contains(k)) continue;
+            float left = pad + (n % 2) * (s + gap), top = pad + (n / 2) * (s + gap);
+            Drawable d = copy(a.icon);
+            if (d == null) continue;
+            d.setBounds((int) left, (int) top, (int) (left + s), (int) (top + s));
+            d.draw(c);
+            n++;
+        }
+        return new BitmapDrawable(getResources(), bm);
+    }
+
+    private FrameLayout.LayoutParams centered() {
+        return new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
+    }
+
+    // =====================================================================
+    // Rendering
+    // =====================================================================
+
+    private void renderAll() {
+        renderHome();
+        renderDrawer();
+    }
+
+    private void renderHome() {
+        int keep = homePager.getPage();
+        homePager.removeAllViews();
+        for (int p = 0; p < pages; p++) {
+            CellGrid g = new CellGrid(this, cols, rows);
+            for (int r = 0; r < rows; r++)
+                for (int c = 0; c < cols; c++)
+                    g.addView(makeSlot(p, r, c));
+            homePager.addView(g);
+        }
+        dock.setGrid(cols, 1);
+        dock.removeAllViews();
+        for (int c = 0; c < cols; c++) dock.addView(makeSlot(Item.DOCK, 0, c));
+        homePager.setPage(Math.min(keep, pages - 1), false);
+    }
+
+    private FrameLayout makeSlot(int page, int row, int col) {
+        FrameLayout slot = new FrameLayout(this);
+        Item it = itemAt(page, row, col);
+        View v = null;
+        if (it != null) v = it.folder ? folderView(it, page != Item.DOCK) : homeAppView(it, page != Item.DOCK);
+        if (v != null) {
+            slot.addView(v, centered());
+        } else {
+            slot.setOnLongClickListener(x -> { enterEditMode(); return true; });
+            slot.setOnClickListener(x -> { if (editMode) exitEditMode(); });
+        }
+        slot.setOnDragListener((x, e) -> onSlotDrag(slot, page, row, col, e));
+        return slot;
+    }
+
+    private View homeAppView(Item it, boolean showLabel) {
+        App a = apps.get(it.key);
+        if (a == null) return null;
+        boolean inv = isInvisible(a.key());
+        View v = iconView(copy(a.icon), a.label, inv, showLabel);
+        v.setOnClickListener(x -> launch(a, x));
+        DragInfo di = new DragInfo();
+        di.item = it;
+        attachPress(v, inv, x -> homeAppMenu(x, it, a), () -> askPin(() -> invisibleMenu(a, it)), di);
+        return v;
+    }
+
+    private View folderView(Item f, boolean showLabel) {
+        View v = iconView(folderIcon(f), f.name, false, showLabel);
+        v.setOnClickListener(x -> openFolder(f));
+        DragInfo di = new DragInfo();
+        di.item = f;
+        attachPress(v, false, x -> folderMenu(x, f), null, di);
+        return v;
+    }
+
+    private List<App> drawerApps() {
+        Set<String> hidden = getSet(KEY_HIDDEN);
+        List<App> out = new ArrayList<>();
+        for (App a : sorted) if (!hidden.contains(a.key())) out.add(a);
+        return out;
+    }
+
+    private void renderDrawer() {
+        int keep = drawerPager.getPage();
+        drawerPager.removeAllViews();
+        List<App> list = drawerApps();
+        int per = cols * rows;
+        int n = Math.max(1, (list.size() + per - 1) / per);
+        for (int p = 0; p < n; p++) {
+            CellGrid g = new CellGrid(this, cols, rows);
+            for (int i = 0; i < per; i++) {
+                FrameLayout slot = new FrameLayout(this);
+                int idx = p * per + i;
+                if (idx < list.size()) slot.addView(drawerIcon(list.get(idx), true), centered());
+                g.addView(slot);
+            }
+            drawerPager.addView(g);
+        }
+        drawerPager.setPage(Math.min(keep, n - 1), false);
+        renderSearch();
+    }
+
+    private View drawerIcon(App a, boolean allowInvisible) {
+        boolean inv = allowInvisible && isInvisible(a.key());
+        View v = iconView(copy(a.icon), a.label, inv, true);
+        v.setOnClickListener(x -> {
+            launch(a, x);
+            ui.postDelayed(() -> closeDrawer(false), 400);
+        });
+        DragInfo di = new DragInfo();
+        di.key = a.key();
+        di.fromDrawer = true;
+        attachPress(v, inv, x -> drawerMenu(x, a), () -> askPin(() -> invisibleMenu(a, null)), di);
+        return v;
+    }
+
+    private void renderSearch() {
+        if (drawerSearch == null) return;
+        String q = drawerSearch.getText().toString().trim().toLowerCase(Locale.getDefault());
+        if (q.isEmpty()) {
+            searchGrid.setVisibility(View.GONE);
+            drawerPager.setVisibility(View.VISIBLE);
+            drawerDots.setVisibility(View.VISIBLE);
+            return;
+        }
+        searchGrid.setGrid(cols, rows);
+        searchGrid.removeAllViews();
+        Set<String> inv = getSet(KEY_INVISIBLE);
+        int max = cols * rows, n = 0;
+        for (App a : drawerApps()) {
+            if (n >= max) break;
+            if (inv.contains(a.key())) continue; // invisible apps never show in search
+            if (!a.label.toLowerCase(Locale.getDefault()).contains(q)) continue;
+            FrameLayout slot = new FrameLayout(this);
+            slot.addView(drawerIcon(a, false), centered());
+            searchGrid.addView(slot);
+            n++;
+        }
+        drawerPager.setVisibility(View.GONE);
+        drawerDots.setVisibility(View.GONE);
+        searchGrid.setVisibility(View.VISIBLE);
+    }
+
+    // =====================================================================
+    // Touch: tap, long-press menu, or long-press-and-drag (like One UI)
+    // =====================================================================
+
+    private void attachPress(View v, boolean secret, Function<View, PopupMenu> menu,
+                             Runnable secretMenu, DragInfo info) {
+        final float[] down = new float[2];
+        final boolean[] armed = {false};
+        final boolean[] pendingPin = {false};
+        final PopupMenu[] pm = {null};
+        v.setOnTouchListener((x, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    down[0] = e.getRawX();
+                    down[1] = e.getRawY();
+                    armed[0] = false;
+                    pendingPin[0] = false;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (armed[0] && Math.hypot(e.getRawX() - down[0], e.getRawY() - down[1]) > slop * 2) {
+                        armed[0] = false;
+                        pendingPin[0] = false;
+                        if (pm[0] != null) { pm[0].dismiss(); pm[0] = null; }
+                        startDrag(x, info);
+                    }
+                    break;
+                case MotionEvent.ACTION_UP:
+                    armed[0] = false;
+                    if (pendingPin[0]) {
+                        pendingPin[0] = false;
+                        if (secretMenu != null) ui.post(secretMenu);
+                    }
+                    break;
+                case MotionEvent.ACTION_CANCEL:
+                    armed[0] = false;
+                    pendingPin[0] = false;
+                    break;
+            }
+            return false;
+        });
+        v.setOnLongClickListener(x -> {
+            if (x.getParent() != null) x.getParent().requestDisallowInterceptTouchEvent(true);
+            armed[0] = true;
+            if (secret) pendingPin[0] = true;
+            else pm[0] = menu.apply(x);
+            return true;
+        });
+    }
+
+    private void startDrag(View v, DragInfo info) {
+        dragging = info;
+        info.source = v;
+        ClipData cd = ClipData.newPlainText("hush", "app");
+        try {
+            v.startDragAndDrop(cd, new View.DragShadowBuilder(v), info, View.DRAG_FLAG_OPAQUE);
+        } catch (Exception e) {
+            dragging = null;
+            return;
+        }
+        v.setAlpha(0.25f);
+        if (info.fromDrawer) ui.post(() -> closeDrawer(false));
+        if (info.fromFolder != null) ui.post(this::closeFolder);
+        if (editMode) exitEditMode();
+    }
+
+    private boolean onSlotDrag(FrameLayout slot, int page, int row, int col, DragEvent e) {
+        switch (e.getAction()) {
+            case DragEvent.ACTION_DRAG_STARTED:
+                return true;
+            case DragEvent.ACTION_DRAG_ENTERED:
+                slot.setBackground(rounded(0x33FFFFFF, 18));
+                if (page != Item.DOCK && (col == 0 || col == cols - 1)) scheduleFlip(col == 0 ? -1 : 1);
+                return true;
+            case DragEvent.ACTION_DRAG_EXITED:
+                slot.setBackground(null);
+                cancelFlip();
+                return true;
+            case DragEvent.ACTION_DROP:
+                slot.setBackground(null);
+                cancelFlip();
+                if (dragging != null) handleDrop(dragging, page, row, col);
+                return true;
+            case DragEvent.ACTION_DRAG_ENDED:
+                slot.setBackground(null);
+                if (dragging != null) {
+                    DragInfo d = dragging;
+                    dragging = null;
+                    if (d.source != null) d.source.setAlpha(1f);
+                    cancelFlip();
+                }
+                return true;
+        }
+        return true;
+    }
+
+    /** Hold an app at the left/right edge to move to the next page. */
+    private void scheduleFlip(int dir) {
+        cancelFlip();
+        flip = () -> {
+            int target = homePager.getPage() + dir;
+            if (target < 0) return;
+            if (target >= pages) {
+                pages++;
+                saveLayout();
+                renderHome();
+            }
+            homePager.setPage(target, true);
+        };
+        ui.postDelayed(flip, 650);
+    }
+
+    private void cancelFlip() {
+        if (flip != null) ui.removeCallbacks(flip);
+        flip = null;
+    }
+
+    private void toFolder(Item target, String key) {
+        String first = target.key;
+        target.folder = true;
+        target.key = null;
+        target.name = "Folder";
+        target.apps = new ArrayList<>(Arrays.asList(first, key));
+    }
+
+    private void handleDrop(DragInfo di, int page, int row, int col) {
+        Item target = itemAt(page, row, col);
+        if (di.item != null) {
+            Item m = di.item;
+            if (m == target) return;
+            if (target == null) {
+                m.page = page; m.row = row; m.col = col;
+            } else if (!m.folder && target.folder) {
+                if (!target.apps.contains(m.key)) target.apps.add(m.key);
+                items.remove(m);
+            } else if (!m.folder) {
+                if (!m.key.equals(target.key)) toFolder(target, m.key);
+                items.remove(m);
+            } else {
+                int p = m.page, r = m.row, c = m.col;
+                m.page = target.page; m.row = target.row; m.col = target.col;
+                target.page = p; target.row = r; target.col = c;
+            }
+        } else {
+            String k = di.key;
+            if (target == null) {
+                items.add(Item.app(k, page, row, col));
+            } else if (target.folder) {
+                if (!target.apps.contains(k)) target.apps.add(k);
+            } else if (!k.equals(target.key)) {
+                toFolder(target, k);
+            }
+            if (di.fromFolder != null && di.fromFolder != target) di.fromFolder.apps.remove(k);
+        }
+        normalize();
+        saveLayout();
+        ui.post(this::renderHome);
+    }
+
+    // =====================================================================
+    // Menus
+    // =====================================================================
+
+    private boolean needPin() {
+        if (prefs.contains(KEY_PIN)) return false;
+        setPinDialog(true);
+        return true;
+    }
+
+    private PopupMenu homeAppMenu(View anchor, Item it, App a) {
+        PopupMenu pm = new PopupMenu(this, anchor);
+        Menu m = pm.getMenu();
+        m.add(0, 1, 0, "Remove from Home");
+        m.add(0, 2, 0, "Make invisible");
+        m.add(0, 3, 0, "Hide app");
+        m.add(0, 4, 0, "App info");
+        pm.setOnMenuItemClickListener(mi -> {
+            switch (mi.getItemId()) {
+                case 1: items.remove(it); saveLayout(); renderHome(); break;
+                case 2: setInvisible(a, true); break;
+                case 3: hideApp(a); break;
+                case 4: appInfo(a); break;
+            }
+            return true;
+        });
+        pm.show();
+        return pm;
+    }
+
+    private PopupMenu folderMenu(View anchor, Item f) {
+        PopupMenu pm = new PopupMenu(this, anchor);
+        Menu m = pm.getMenu();
+        m.add(0, 1, 0, "Rename");
+        m.add(0, 2, 0, "Remove folder");
+        pm.setOnMenuItemClickListener(mi -> {
+            if (mi.getItemId() == 1) renameFolder(f);
+            else { items.remove(f); saveLayout(); renderHome(); }
+            return true;
+        });
+        pm.show();
+        return pm;
+    }
+
+    private PopupMenu drawerMenu(View anchor, App a) {
+        PopupMenu pm = new PopupMenu(this, anchor);
+        Menu m = pm.getMenu();
+        m.add(0, 1, 0, "Add to Home");
+        m.add(0, 2, 0, "Make invisible");
+        m.add(0, 3, 0, "Hide app");
+        m.add(0, 4, 0, "App info");
+        pm.setOnMenuItemClickListener(mi -> {
+            switch (mi.getItemId()) {
+                case 1:
+                    int[] pos = firstEmpty();
+                    items.add(Item.app(a.key(), pos[0], pos[1], pos[2]));
+                    saveLayout();
+                    renderHome();
+                    toast("Added to Home");
+                    break;
+                case 2: setInvisible(a, true); break;
+                case 3: hideApp(a); break;
+                case 4: appInfo(a); break;
+            }
+            return true;
+        });
+        pm.show();
+        return pm;
+    }
+
+    private PopupMenu folderAppMenu(View anchor, Item f, App a) {
+        PopupMenu pm = new PopupMenu(this, anchor);
+        Menu m = pm.getMenu();
+        m.add(0, 1, 0, "Remove from folder");
+        m.add(0, 2, 0, "Make invisible");
+        m.add(0, 3, 0, "Hide app");
+        m.add(0, 4, 0, "App info");
+        pm.setOnMenuItemClickListener(mi -> {
+            switch (mi.getItemId()) {
+                case 1:
+                    f.apps.remove(a.key());
+                    int[] pos = firstEmpty();
+                    items.add(Item.app(a.key(), pos[0], pos[1], pos[2]));
+                    normalize();
+                    saveLayout();
+                    closeFolder();
+                    break;
+                case 2: closeFolder(); setInvisible(a, true); break;
+                case 3: closeFolder(); hideApp(a); break;
+                case 4: appInfo(a); break;
+            }
+            return true;
+        });
+        pm.show();
+        return pm;
+    }
+
+    /** Menu for an invisible app (only after the PIN, since it shows the name). */
+    private void invisibleMenu(App a, Item homeItem) {
+        List<String> opts = new ArrayList<>(Arrays.asList("Make visible again", "Hide completely"));
+        if (homeItem != null) opts.add("Remove from Home");
+        opts.add("App info");
         new AlertDialog.Builder(this)
                 .setTitle(a.label + " (invisible)")
-                .setItems(new String[]{"Make visible again", "Hide completely", "App info"}, (d, which) -> {
-                    if (which == 0) {
-                        restore(a);
-                        Toast.makeText(this, a.label + " is visible again", Toast.LENGTH_SHORT).show();
-                    } else if (which == 1) {
-                        restore(a);
-                        Set<String> h = hiddenSet();
-                        h.add(a.key());
-                        saveHidden(h);
-                        applyFilter();
-                    } else {
-                        openAppInfo(a);
+                .setItems(opts.toArray(new String[0]), (d, w) -> {
+                    String o = opts.get(w);
+                    if (o.startsWith("Make visible")) setInvisible(a, false);
+                    else if (o.startsWith("Hide")) hideApp(a);
+                    else if (o.startsWith("Remove")) { items.remove(homeItem); saveLayout(); renderHome(); }
+                    else appInfo(a);
+                })
+                .show();
+    }
+
+    private void setInvisible(App a, boolean on) {
+        if (on && needPin()) return;
+        Set<String> s = getSet(KEY_INVISIBLE);
+        if (on) s.add(a.key()); else s.remove(a.key());
+        putSet(KEY_INVISIBLE, s);
+        renderAll();
+        toast(on ? a.label + " is invisible. Tap its empty spot to open it." : a.label + " is visible again");
+    }
+
+    private void hideApp(App a) {
+        if (needPin()) return;
+        Set<String> h = getSet(KEY_HIDDEN);
+        h.add(a.key());
+        putSet(KEY_HIDDEN, h);
+        Set<String> inv = getSet(KEY_INVISIBLE);
+        inv.remove(a.key());
+        putSet(KEY_INVISIBLE, inv);
+        normalize();
+        saveLayout();
+        renderAll();
+        toast(a.label + " is hidden. Find it in Home settings > Hidden apps.");
+    }
+
+    private void restore(App a) {
+        Set<String> h = getSet(KEY_HIDDEN);
+        h.remove(a.key());
+        putSet(KEY_HIDDEN, h);
+        Set<String> inv = getSet(KEY_INVISIBLE);
+        inv.remove(a.key());
+        putSet(KEY_INVISIBLE, inv);
+        renderAll();
+    }
+
+    private void renameFolder(Item f) {
+        EditText e = new EditText(this);
+        e.setText(f.name);
+        e.setSingleLine(true);
+        new AlertDialog.Builder(this)
+                .setTitle("Folder name")
+                .setView(padded(e))
+                .setPositiveButton("Done", (d, w) -> {
+                    f.name = e.getText().toString().trim();
+                    saveLayout();
+                    renderHome();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    // =====================================================================
+    // Folders
+    // =====================================================================
+
+    private void openFolder(Item f) {
+        openFolder = f;
+        folderLayer.removeAllViews();
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackground(rounded(0xF0262629, 28));
+        panel.setPadding(dp(16), dp(16), dp(16), dp(16));
+        panel.setClickable(true);
+
+        folderTitle = new EditText(this);
+        folderTitle.setText(f.name);
+        folderTitle.setHint("Folder name");
+        folderTitle.setHintTextColor(0x80FFFFFF);
+        folderTitle.setTextColor(Color.WHITE);
+        folderTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        folderTitle.setGravity(Gravity.CENTER);
+        folderTitle.setSingleLine(true);
+        folderTitle.setBackground(null);
+        panel.addView(folderTitle, new LinearLayout.LayoutParams(-1, -2));
+
+        List<App> list = new ArrayList<>();
+        for (String k : f.apps) { App a = apps.get(k); if (a != null) list.add(a); }
+        int fc = tablet ? 4 : 3;
+        int fr = Math.max(1, (list.size() + fc - 1) / fc);
+        int cellW = dp(tablet ? 112 : 92), cellH = iconPx + dp(50);
+        CellGrid g = new CellGrid(this, fc, fr);
+        for (int i = 0; i < fc * fr; i++) {
+            FrameLayout slot = new FrameLayout(this);
+            if (i < list.size()) {
+                App a = list.get(i);
+                boolean inv = isInvisible(a.key());
+                View v = iconView(copy(a.icon), a.label, inv, true);
+                v.setOnClickListener(x -> { launch(a, x); ui.postDelayed(this::closeFolder, 400); });
+                DragInfo di = new DragInfo();
+                di.key = a.key();
+                di.fromFolder = f;
+                attachPress(v, inv, x -> folderAppMenu(x, f, a), () -> askPin(() -> invisibleMenu(a, null)), di);
+                slot.addView(v, centered());
+            }
+            g.addView(slot);
+        }
+        panel.addView(g, new LinearLayout.LayoutParams(fc * cellW, fr * cellH));
+
+        folderLayer.addView(panel, centered());
+        folderLayer.setVisibility(View.VISIBLE);
+        panel.setScaleX(0.9f);
+        panel.setScaleY(0.9f);
+        panel.setAlpha(0f);
+        panel.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(180);
+    }
+
+    private void closeFolder() {
+        if (openFolder == null) return;
+        openFolder.name = folderTitle.getText().toString().trim();
+        openFolder = null;
+        hideKeyboard();
+        folderLayer.setVisibility(View.GONE);
+        folderLayer.removeAllViews();
+        saveLayout();
+        if (dragging == null) renderHome();
+    }
+
+    // =====================================================================
+    // Apps screen open/close
+    // =====================================================================
+
+    private void openDrawer() {
+        if (drawerOpen) return;
+        drawerOpen = true;
+        drawerSearch.setText("");
+        drawerPager.setPage(0, false);
+        drawerLayer.setVisibility(View.VISIBLE);
+        drawerLayer.setTranslationY(root.getHeight() * 0.2f);
+        drawerLayer.setAlpha(0f);
+        drawerLayer.animate().translationY(0).alpha(1f).setDuration(220);
+        homeLayer.animate().alpha(0f).setDuration(220);
+    }
+
+    private void closeDrawer(boolean animate) {
+        if (!drawerOpen) return;
+        drawerOpen = false;
+        hideKeyboard();
+        drawerSearch.clearFocus();
+        homeLayer.animate().alpha(1f).setDuration(200);
+        if (animate) {
+            drawerLayer.animate().translationY(root.getHeight() * 0.2f).alpha(0f).setDuration(200)
+                    .withEndAction(() -> { if (!drawerOpen) drawerLayer.setVisibility(View.GONE); });
+        } else {
+            drawerLayer.animate().cancel();
+            drawerLayer.setVisibility(View.GONE);
+            homeLayer.animate().cancel();
+            homeLayer.setAlpha(1f);
+        }
+    }
+
+    // =====================================================================
+    // Edit mode (long-press empty space)
+    // =====================================================================
+
+    private void enterEditMode() {
+        if (editMode) return;
+        editMode = true;
+        homePager.animate().scaleX(0.84f).scaleY(0.84f).setDuration(200);
+        editBar.setVisibility(View.VISIBLE);
+    }
+
+    private void exitEditMode() {
+        if (!editMode) return;
+        editMode = false;
+        homePager.animate().scaleX(1f).scaleY(1f).setDuration(200);
+        editBar.setVisibility(View.GONE);
+    }
+
+    private void addPage() {
+        pages++;
+        saveLayout();
+        renderHome();
+        homePager.setPage(pages - 1, true);
+    }
+
+    private void deletePage() {
+        if (pages <= 1) { toast("You need at least one page"); return; }
+        int p = homePager.getPage();
+        boolean hasItems = false;
+        for (Item it : items) if (it.page == p) { hasItems = true; break; }
+        Runnable doIt = () -> {
+            for (Item it : new ArrayList<>(items)) {
+                if (it.page == p) items.remove(it);
+                else if (it.page > p) it.page--;
+            }
+            pages--;
+            saveLayout();
+            renderHome();
+        };
+        if (!hasItems) { doIt.run(); return; }
+        new AlertDialog.Builder(this)
+                .setTitle("Delete this page?")
+                .setMessage("Its apps come off Home but stay on the Apps screen.")
+                .setPositiveButton("Delete", (d, w) -> doIt.run())
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void settingsMenu() {
+        String[] opts = {"Home screen grid", "Hidden apps", "Change PIN", "Make Hush my home screen", "Reset Home layout"};
+        new AlertDialog.Builder(this)
+                .setTitle("Home screen settings")
+                .setItems(opts, (d, w) -> {
+                    switch (w) {
+                        case 0: gridMenu(); break;
+                        case 1: askPin(this::openVault); break;
+                        case 2: askPin(() -> setPinDialog(false)); break;
+                        case 3: openHomeSettings(); break;
+                        case 4:
+                            new AlertDialog.Builder(this)
+                                    .setTitle("Reset Home layout?")
+                                    .setMessage("Your pages and folders go back to the starting layout. Hidden and invisible apps stay the same.")
+                                    .setPositiveButton("Reset", (x, y) -> { seedLayout(); normalize(); saveLayout(); renderAll(); })
+                                    .setNegativeButton("Cancel", null)
+                                    .show();
+                            break;
                     }
                 })
                 .show();
     }
 
-    // ---------- PIN ----------
+    private void gridMenu() {
+        final int[][] grids = tablet
+                ? new int[][]{{5, 5}, {6, 5}, {6, 6}, {7, 5}}
+                : new int[][]{{4, 5}, {4, 6}, {5, 5}, {5, 6}};
+        String[] names = new String[grids.length];
+        int checked = -1;
+        for (int i = 0; i < grids.length; i++) {
+            names[i] = grids[i][0] + " x " + grids[i][1];
+            if (grids[i][0] == cols && grids[i][1] == rows) checked = i;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Home screen grid")
+                .setSingleChoiceItems(names, checked, (d, w) -> {
+                    applyGrid(grids[w][0], grids[w][1]);
+                    d.dismiss();
+                })
+                .show();
+    }
+
+    private void applyGrid(int c, int r) {
+        cols = c;
+        rows = r;
+        List<Item> overflow = new ArrayList<>();
+        for (Item it : items) {
+            if (it.page == Item.DOCK) { if (it.col >= cols) overflow.add(it); }
+            else if (it.row >= rows || it.col >= cols) overflow.add(it);
+        }
+        for (Item it : overflow) {
+            it.page = -99; // take it off the grid while finding a new spot
+            int[] pos = firstEmpty();
+            it.page = pos[0]; it.row = pos[1]; it.col = pos[2];
+        }
+        saveLayout();
+        renderAll();
+    }
+
+    // =====================================================================
+    // PIN + hidden apps
+    // =====================================================================
 
     private static String hash(String pin) {
         try {
@@ -459,15 +1318,14 @@ public class MainActivity extends Activity {
             d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
     }
 
-    /** firstTime = welcome screen that can't be skipped. */
     private void setPinDialog(boolean firstTime) {
         EditText field = pinField("New PIN (4+ digits)");
         AlertDialog d = new AlertDialog.Builder(this)
                 .setTitle(firstTime ? "Welcome to Hush" : "Change PIN")
                 .setMessage(firstTime
-                        ? "Pick a PIN. You'll need it to see your hidden apps.\n\n"
-                          + "To hide an app or make it invisible: long-press it.\n"
-                          + "To see hidden apps: long-press the clock."
+                        ? "Pick a PIN. You'll need it to see hidden apps.\n\n"
+                          + "Long-press any app to hide it or make it invisible.\n"
+                          + "Hidden apps: long-press empty space > Settings > Hidden apps."
                         : "Enter your new PIN.")
                 .setView(padded(field))
                 .setCancelable(!firstTime)
@@ -476,13 +1334,10 @@ public class MainActivity extends Activity {
         if (!firstTime) d.setButton(AlertDialog.BUTTON_NEGATIVE, "Cancel", (x, y) -> {});
         d.setOnShowListener(x -> d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String pin = field.getText().toString().trim();
-            if (pin.length() < 4) {
-                Toast.makeText(this, "Use at least 4 digits", Toast.LENGTH_SHORT).show();
-                return;
-            }
+            if (pin.length() < 4) { toast("Use at least 4 digits"); return; }
             prefs.edit().putString(KEY_PIN, hash(pin)).apply();
             d.dismiss();
-            Toast.makeText(this, "PIN saved", Toast.LENGTH_SHORT).show();
+            toast("PIN saved");
             if (firstTime) askMakeHome();
         }));
         showKeyboard(d);
@@ -499,89 +1354,53 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Cancel", null)
                 .create();
         d.setOnShowListener(x -> d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            String pin = field.getText().toString().trim();
-            if (hash(pin).equals(prefs.getString(KEY_PIN, ""))) {
+            if (hash(field.getText().toString().trim()).equals(prefs.getString(KEY_PIN, ""))) {
                 d.dismiss();
                 onSuccess.run();
             } else {
                 field.setText("");
-                Toast.makeText(this, "Wrong PIN", Toast.LENGTH_SHORT).show();
+                toast("Wrong PIN");
             }
         }));
         showKeyboard(d);
         d.show();
     }
 
-    // ---------- Hidden vault ----------
-
-    private void openVault() {
-        Set<String> hidden = hiddenSet();
-        Set<String> invisible = invisibleSet();
-        List<App> items = new ArrayList<>();
-        for (App a : all) if (hidden.contains(a.key()) || invisible.contains(a.key())) items.add(a);
-
-        AlertDialog.Builder b = new AlertDialog.Builder(this)
-                .setTitle("Hidden & invisible apps")
-                .setNeutralButton("Settings", (d, w) -> settingsMenu())
-                .setNegativeButton("Close", null);
-
-        if (items.isEmpty()) {
-            b.setMessage("Nothing hidden yet. Long-press any app on the home screen to hide it.");
-        } else {
-            String[] labels = new String[items.size()];
-            for (int i = 0; i < labels.length; i++) {
-                App a = items.get(i);
-                labels[i] = invisible.contains(a.key()) ? a.label + "  (invisible)" : a.label;
-            }
-            b.setItems(labels, (d, which) -> hiddenAppMenu(items.get(which)));
-        }
-        b.show();
-    }
-
-    private void hiddenAppMenu(App a) {
-        new AlertDialog.Builder(this)
-                .setTitle(a.label)
-                .setItems(new String[]{"Open", "Unhide (put back on home screen)"}, (d, which) -> {
-                    if (which == 0) {
-                        launch(a);
-                    } else {
-                        restore(a);
-                        Toast.makeText(this, a.label + " is back on the home screen", Toast.LENGTH_SHORT).show();
-                    }
-                })
-                .show();
-    }
-
-    private void settingsMenu() {
-        new AlertDialog.Builder(this)
-                .setTitle("Hush settings")
-                .setItems(new String[]{"Change PIN", "Make Hush my home screen", "Unhide all apps"}, (d, which) -> {
-                    if (which == 0) setPinDialog(false);
-                    else if (which == 1) openHomeSettings();
-                    else {
-                        saveHidden(new HashSet<>());
-                        saveInvisible(new HashSet<>());
-                        applyFilter();
-                        Toast.makeText(this, "All apps are visible again", Toast.LENGTH_SHORT).show();
-                    }
-                })
-                .show();
-    }
-
     private void askMakeHome() {
         new AlertDialog.Builder(this)
                 .setTitle("Make Hush your home screen?")
-                .setMessage("On the next screen, choose Hush as your Home app. Then the Home button always brings you here.")
+                .setMessage("On the next screen, choose Hush as your Home app.")
                 .setPositiveButton("Set it up", (d, w) -> openHomeSettings())
                 .setNegativeButton("Later", null)
                 .show();
     }
 
-    private void openHomeSettings() {
-        try {
-            startActivity(new Intent(Settings.ACTION_HOME_SETTINGS));
-        } catch (Exception e) {
-            try { startActivity(new Intent(Settings.ACTION_SETTINGS)); } catch (Exception ignored) {}
+    private void openVault() {
+        Set<String> hidden = getSet(KEY_HIDDEN), inv = getSet(KEY_INVISIBLE);
+        List<App> list = new ArrayList<>();
+        for (App a : sorted) if (hidden.contains(a.key()) || inv.contains(a.key())) list.add(a);
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle("Hidden & invisible apps")
+                .setNegativeButton("Close", null);
+        if (list.isEmpty()) {
+            b.setMessage("Nothing hidden yet. Long-press any app to hide it or make it invisible.");
+        } else {
+            String[] labels = new String[list.size()];
+            for (int i = 0; i < labels.length; i++) {
+                App a = list.get(i);
+                labels[i] = inv.contains(a.key()) ? a.label + "  (invisible)" : a.label;
+            }
+            b.setItems(labels, (d, w) -> {
+                App a = list.get(w);
+                new AlertDialog.Builder(this)
+                        .setTitle(a.label)
+                        .setItems(new String[]{"Open", "Unhide / make visible"}, (x, which) -> {
+                            if (which == 0) launch(a, null);
+                            else { restore(a); toast(a.label + " is back"); }
+                        })
+                        .show();
+            });
         }
+        b.show();
     }
 }

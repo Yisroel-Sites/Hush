@@ -98,7 +98,9 @@ public class MainActivity extends Activity {
     private boolean loaded, pinPrompted, inFront;
 
     private final List<Item> items = new ArrayList<>();
-    private int cols, rows, pages;
+    private int cols, rows, pages, dockCols, homePage;
+    private static final String LAYOUT_URL =
+            "https://raw.githubusercontent.com/Yisroel-Sites/Hush/main/layout.json";
     private boolean tablet;
     private int iconPx, slop;
 
@@ -184,7 +186,7 @@ public class MainActivity extends Activity {
         if (openFolder != null) closeFolder();
         else if (drawerOpen) closeDrawer(wasHome);
         else if (editMode) exitEditMode();
-        else if (wasHome) homePager.setPage(0, true);
+        else if (wasHome) homePager.setPage(homePage, true);
     }
 
     @Override
@@ -243,6 +245,8 @@ public class MainActivity extends Activity {
         cols = prefs.getInt("cols", tablet ? 6 : 4);
         rows = prefs.getInt("rows", tablet ? 5 : 6);
         pages = Math.max(1, prefs.getInt("pages", 1));
+        dockCols = prefs.getInt("dockCols", cols);
+        homePage = prefs.getInt("homePage", 0);
         items.clear();
         String s = prefs.getString("layout", null);
         if (s == null) return;
@@ -262,6 +266,8 @@ public class MainActivity extends Activity {
                 .putInt("pages", pages)
                 .putInt("cols", cols)
                 .putInt("rows", rows)
+                .putInt("dockCols", dockCols)
+                .putInt("homePage", homePage)
                 .apply();
     }
 
@@ -643,9 +649,9 @@ public class MainActivity extends Activity {
                     g.addView(makeSlot(p, r, c));
             homePager.addView(g);
         }
-        dock.setGrid(cols, 1);
+        dock.setGrid(dockCols, 1);
         dock.removeAllViews();
-        for (int c = 0; c < cols; c++) dock.addView(makeSlot(Item.DOCK, 0, c));
+        for (int c = 0; c < dockCols; c++) dock.addView(makeSlot(Item.DOCK, 0, c));
         homePager.setPage(Math.min(keep, pages - 1), false);
     }
 
@@ -1223,7 +1229,8 @@ public class MainActivity extends Activity {
     }
 
     private void settingsMenu() {
-        String[] opts = {"Home screen grid", "Hidden apps", "Change PIN", "Make Hush my home screen", "Reset Home layout"};
+        String[] opts = {"Home screen grid", "Hidden apps", "Change PIN", "Make Hush my home screen",
+                "Reset Home layout", "Copy my Samsung layout"};
         new AlertDialog.Builder(this)
                 .setTitle("Home screen settings")
                 .setItems(opts, (d, w) -> {
@@ -1240,9 +1247,140 @@ public class MainActivity extends Activity {
                                     .setNegativeButton("Cancel", null)
                                     .show();
                             break;
+                        case 5: confirmImport(); break;
                     }
                 })
                 .show();
+    }
+
+    // =====================================================================
+    // Copy my Samsung layout (made by Claude from screenshots)
+    // =====================================================================
+
+    private void confirmImport() {
+        new AlertDialog.Builder(this)
+                .setTitle("Copy my Samsung layout?")
+                .setMessage("This replaces your Hush pages, folders and bottom bar with your Samsung layout. "
+                        + "Hidden and invisible apps stay the same.")
+                .setPositiveButton("Copy", (d, w) -> downloadLayout())
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void downloadLayout() {
+        toast("Getting your layout...");
+        new Thread(() -> {
+            String body = null;
+            try {
+                java.net.URL u = new java.net.URL(LAYOUT_URL + "?t=" + System.currentTimeMillis());
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) u.openConnection();
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(15000);
+                c.setUseCaches(false);
+                if (c.getResponseCode() == 200) {
+                    java.io.InputStream in = c.getInputStream();
+                    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                    in.close();
+                    body = new String(bo.toByteArray(), StandardCharsets.UTF_8);
+                }
+                c.disconnect();
+            } catch (Exception ignored) {}
+            final String b = body;
+            ui.post(() -> applyImported(b));
+        }).start();
+    }
+
+    /** Finds an installed app by its name ("Chrome") or "Name|package" if two apps share a name. */
+    private String findKey(String spec) {
+        if (spec == null) return null;
+        String label = spec, pkg = null;
+        int bar = spec.indexOf('|');
+        if (bar >= 0) { label = spec.substring(0, bar).trim(); pkg = spec.substring(bar + 1).trim(); }
+        if (pkg != null && !pkg.isEmpty()) {
+            for (App a : sorted) if (a.cn.getPackageName().equals(pkg)) return a.key();
+        }
+        for (App a : sorted) if (a.label.equalsIgnoreCase(label)) return a.key();
+        String low = label.toLowerCase(Locale.getDefault());
+        for (App a : sorted) if (a.label.toLowerCase(Locale.getDefault()).startsWith(low)) return a.key();
+        return null;
+    }
+
+    private void parseEntry(org.json.JSONObject x, int page, int row, int col,
+                            List<Item> out, List<String> missing) throws org.json.JSONException {
+        if (x.has("folder")) {
+            List<String> keys = new ArrayList<>();
+            JSONArray a = x.getJSONArray("apps");
+            for (int i = 0; i < a.length(); i++) {
+                String k = findKey(a.getString(i));
+                if (k == null) missing.add(a.getString(i)); else keys.add(k);
+            }
+            if (!keys.isEmpty()) out.add(Item.folder(x.getString("folder"), keys, page, row, col));
+        } else {
+            String spec = x.getString("app");
+            String k = findKey(spec);
+            if (k == null) missing.add(spec); else out.add(Item.app(k, page, row, col));
+        }
+    }
+
+    private void applyImported(String body) {
+        if (body == null) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Layout not ready yet")
+                    .setMessage("Send Claude screenshots of each Samsung home screen page first. "
+                            + "Then come back and tap this again.")
+                    .setPositiveButton("OK", null)
+                    .show();
+            return;
+        }
+        try {
+            org.json.JSONObject o = new org.json.JSONObject(body);
+            List<Item> out = new ArrayList<>();
+            List<String> missing = new ArrayList<>();
+            JSONArray pg = o.getJSONArray("pages");
+            for (int p = 0; p < pg.length(); p++) {
+                JSONArray entries = pg.getJSONArray(p);
+                for (int i = 0; i < entries.length(); i++) {
+                    org.json.JSONObject x = entries.getJSONObject(i);
+                    parseEntry(x, p, x.getInt("r"), x.getInt("c"), out, missing);
+                }
+            }
+            JSONArray dk = o.optJSONArray("dock");
+            int dockN = 0;
+            if (dk != null) {
+                dockN = dk.length();
+                for (int i = 0; i < dk.length(); i++) {
+                    org.json.JSONObject x = dk.optJSONObject(i);
+                    if (x == null) {
+                        x = new org.json.JSONObject();
+                        x.put("app", dk.getString(i));
+                    }
+                    parseEntry(x, Item.DOCK, 0, i, out, missing);
+                }
+            }
+            cols = o.optInt("cols", cols);
+            rows = o.optInt("rows", rows);
+            dockCols = Math.max(o.optInt("dockCols", Math.max(cols, dockN)), 1);
+            pages = Math.max(1, pg.length());
+            homePage = Math.max(0, Math.min(o.optInt("home", 0), pages - 1));
+            items.clear();
+            items.addAll(out);
+            normalize();
+            saveLayout();
+            renderAll();
+            homePager.setPage(homePage, false);
+            String msg = "Placed " + out.size() + " apps and folders.";
+            if (!missing.isEmpty()) msg += "\n\nCouldn't find: " + TextUtils.join(", ", missing);
+            new AlertDialog.Builder(this)
+                    .setTitle("Layout copied")
+                    .setMessage(msg)
+                    .setPositiveButton("OK", null)
+                    .show();
+        } catch (Exception e) {
+            toast("That layout file has a problem. Tell Claude.");
+        }
     }
 
     private void gridMenu() {
@@ -1269,7 +1407,7 @@ public class MainActivity extends Activity {
         rows = r;
         List<Item> overflow = new ArrayList<>();
         for (Item it : items) {
-            if (it.page == Item.DOCK) { if (it.col >= cols) overflow.add(it); }
+            if (it.page == Item.DOCK) { if (it.col >= dockCols) overflow.add(it); }
             else if (it.row >= rows || it.col >= cols) overflow.add(it);
         }
         for (Item it : overflow) {

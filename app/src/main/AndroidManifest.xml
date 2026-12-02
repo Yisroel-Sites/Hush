@@ -4,6 +4,9 @@
     <!-- Swipe down on Home opens the notification panel, like One UI -->
     <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
 
+    <!-- Only used to download your copied Samsung layout -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <!-- Lets Hush see every app that has a home-screen icon (Android 11+) -->
     <queries>
         <intent>

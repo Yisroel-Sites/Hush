@@ -16,6 +16,21 @@ public class Item {
     public String name = "";    // folder name
     public List<String> apps = new ArrayList<>(); // folder contents
     public int page, row, col;
+    public int widgetId = -1;   // a live widget when >= 0
+    public int spanX = 1, spanY = 1;
+
+    public boolean isWidget() { return widgetId >= 0; }
+
+    public static Item widget(int id, int page, int row, int col, int sx, int sy) {
+        Item i = new Item();
+        i.widgetId = id;
+        i.page = page;
+        i.row = row;
+        i.col = col;
+        i.spanX = sx;
+        i.spanY = sy;
+        return i;
+    }
 
     public static Item app(String key, int page, int row, int col) {
         Item i = new Item();
@@ -46,6 +61,10 @@ public class Item {
         if (folder) {
             o.put("n", name);
             o.put("a", new JSONArray(apps));
+        } else if (isWidget()) {
+            o.put("w", widgetId);
+            o.put("sx", spanX);
+            o.put("sy", spanY);
         } else {
             o.put("k", key);
         }
@@ -62,6 +81,10 @@ public class Item {
             i.name = o.optString("n", "");
             JSONArray a = o.optJSONArray("a");
             if (a != null) for (int k = 0; k < a.length(); k++) i.apps.add(a.getString(k));
+        } else if (o.has("w")) {
+            i.widgetId = o.getInt("w");
+            i.spanX = o.optInt("sx", 1);
+            i.spanY = o.optInt("sy", 1);
         } else {
             i.key = o.getString("k");
         }

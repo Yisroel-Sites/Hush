@@ -10,8 +10,18 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.appwidget.AppWidgetManager;
+import android.appwidget.AppWidgetProviderInfo;
+import android.content.pm.LauncherActivityInfo;
+import android.content.pm.LauncherApps;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.content.pm.ShortcutInfo;
+import android.graphics.Rect;
+import android.os.UserHandle;
+import android.os.UserManager;
+import android.view.ViewGroup;
+import android.widget.BaseAdapter;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -75,7 +85,13 @@ public class MainActivity extends Activity {
         String label;
         ComponentName cn;
         Drawable icon;
-        String key() { return cn.flattenToString(); }
+        UserHandle user;
+        boolean main = true;      // the normal (personal) profile
+        boolean personal = true;  // shows on the Personal tab (main + Samsung dual apps)
+        boolean isShortcut;       // a website/app shortcut, e.g. from Chrome
+        String pkg, shortcutId;
+        String key;
+        String key() { return key; }
     }
 
     static class DragInfo {
@@ -128,8 +144,31 @@ public class MainActivity extends Activity {
     private DragInfo dragging;
     private Runnable flip;
 
-    private final BroadcastReceiver pkgReceiver = new BroadcastReceiver() {
-        @Override public void onReceive(Context c, Intent i) { loadApps(); }
+    // Apps across profiles, shortcuts, widgets
+    private LauncherApps la;
+    private UserManager um;
+    private final List<App> shortcuts = new ArrayList<>();
+    private boolean shortcutsLoaded, hasWork;
+    private int tab; // 0 = Personal, 1 = Work
+    private LinearLayout tabRow;
+    private TextView tabPersonal, tabWork;
+
+    private static final int HOST_ID = 1024, REQ_BIND = 11, REQ_CONFIG = 12;
+    private HushWidgetHost host;
+    private AppWidgetManager awm;
+    private int pendingWidgetId = -1;
+    private AppWidgetProviderInfo pendingInfo;
+    private PopupMenu widgetPopup;
+
+    private final Runnable reload = this::loadAppsNow;
+
+    private final LauncherApps.Callback laCallback = new LauncherApps.Callback() {
+        @Override public void onPackageRemoved(String p, UserHandle u) { loadApps(); }
+        @Override public void onPackageAdded(String p, UserHandle u) { loadApps(); }
+        @Override public void onPackageChanged(String p, UserHandle u) { loadApps(); }
+        @Override public void onPackagesAvailable(String[] p, UserHandle u, boolean r) { loadApps(); }
+        @Override public void onPackagesUnavailable(String[] p, UserHandle u, boolean r) { loadApps(); }
+        @Override public void onShortcutsChanged(String p, List<ShortcutInfo> s, UserHandle u) { loadApps(); }
     };
 
     // =====================================================================
@@ -149,23 +188,33 @@ public class MainActivity extends Activity {
                         | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                         | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
 
+        la = (LauncherApps) getSystemService(Context.LAUNCHER_APPS_SERVICE);
+        um = (UserManager) getSystemService(Context.USER_SERVICE);
+        awm = AppWidgetManager.getInstance(this);
+        host = new HushWidgetHost(getApplicationContext(), HOST_ID);
+
         loadLayout();
         buildUi();
 
-        IntentFilter pf = new IntentFilter();
-        pf.addAction(Intent.ACTION_PACKAGE_ADDED);
-        pf.addAction(Intent.ACTION_PACKAGE_REMOVED);
-        pf.addAction(Intent.ACTION_PACKAGE_CHANGED);
-        pf.addDataScheme("package");
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(pkgReceiver, pf, Context.RECEIVER_EXPORTED);
-        else registerReceiver(pkgReceiver, pf);
+        try { la.registerCallback(laCallback, ui); } catch (Exception ignored) {}
+        loadAppsNow();
+    }
 
-        loadApps();
+    @Override
+    protected void onStart() {
+        super.onStart();
+        try { host.startListening(); } catch (Exception ignored) {}
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        try { host.stopListening(); } catch (Exception ignored) {}
     }
 
     @Override
     protected void onDestroy() {
-        try { unregisterReceiver(pkgReceiver); } catch (Exception ignored) {}
+        try { la.unregisterCallback(laCallback); } catch (Exception ignored) {}
         super.onDestroy();
     }
 
@@ -173,6 +222,8 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         inFront = true;
+        // A shortcut was just added from another app (e.g. Chrome)
+        if (!getSet("pendingShortcuts").isEmpty() || (!shortcutsLoaded && loaded)) loadApps();
     }
 
     @Override
@@ -288,16 +339,51 @@ public class MainActivity extends Activity {
                 .apply();
     }
 
+    /** The app or folder sitting exactly in this cell (not widgets). */
     private Item itemAt(int page, int row, int col) {
-        for (Item it : items) if (it.page == page && it.row == row && it.col == col) return it;
+        for (Item it : items)
+            if (!it.isWidget() && it.page == page && it.row == row && it.col == col) return it;
         return null;
+    }
+
+    /** Whatever covers this cell, including a widget that spans over it. */
+    private Item occupant(int page, int row, int col) {
+        for (Item it : items) {
+            if (it.page != page) continue;
+            if (it.isWidget()) {
+                if (row >= it.row && row < it.row + it.spanY && col >= it.col && col < it.col + it.spanX) return it;
+            } else if (it.row == row && it.col == col) return it;
+        }
+        return null;
+    }
+
+    private boolean rectFree(int page, int row, int col, int sx, int sy, Item ignore) {
+        if (row < 0 || col < 0 || row + sy > rows || col + sx > cols) return false;
+        for (int r = row; r < row + sy; r++)
+            for (int c = col; c < col + sx; c++) {
+                Item o = occupant(page, r, c);
+                if (o != null && o != ignore) return false;
+            }
+        return true;
     }
 
     private int[] firstEmpty() {
         for (int p = 0; p < pages; p++)
             for (int r = 0; r < rows; r++)
                 for (int c = 0; c < cols; c++)
-                    if (itemAt(p, r, c) == null) return new int[]{p, r, c};
+                    if (occupant(p, r, c) == null) return new int[]{p, r, c};
+        pages++;
+        return new int[]{pages - 1, 0, 0};
+    }
+
+    /** Finds room for a widget, starting on the page you're looking at. */
+    private int[] findSpace(int sx, int sy, int startPage) {
+        for (int k = 0; k < pages; k++) {
+            int p = (startPage + k) % pages;
+            for (int r = 0; r + sy <= rows; r++)
+                for (int c = 0; c + sx <= cols; c++)
+                    if (rectFree(p, r, c, sx, sy, null)) return new int[]{p, r, c};
+        }
         pages++;
         return new int[]{pages - 1, 0, 0};
     }
@@ -315,7 +401,8 @@ public class MainActivity extends Activity {
                 List<String> keep = new ArrayList<>();
                 for (String k : it.apps) {
                     if (hidden.contains(k)) continue;
-                    if (loaded && !apps.containsKey(k)) continue;
+                    boolean sc = k.startsWith("s:") && !shortcutsLoaded;
+                    if (loaded && !sc && !apps.containsKey(k)) continue;
                     if (!keep.contains(k)) keep.add(k);
                 }
                 it.apps = keep;
@@ -325,7 +412,14 @@ public class MainActivity extends Activity {
                     it.key = keep.get(0);
                     it.apps = new ArrayList<>();
                 }
+            } else if (it.isWidget()) {
+                if (loaded && awm.getAppWidgetInfo(it.widgetId) == null) {
+                    try { host.deleteAppWidgetId(it.widgetId); } catch (Exception ignored) {}
+                    items.remove(it);
+                }
             } else {
+                // Shortcuts can only be read while Hush is the home app; keep them until then
+                if (it.key != null && it.key.startsWith("s:") && !shortcutsLoaded) continue;
                 if (hidden.contains(it.key) || (loaded && !apps.containsKey(it.key))) items.remove(it);
             }
         }
@@ -335,30 +429,92 @@ public class MainActivity extends Activity {
     // Apps
     // =====================================================================
 
+    /** Reloads apps soon (several changes in a row only reload once). */
     private void loadApps() {
+        ui.removeCallbacks(reload);
+        ui.postDelayed(reload, 300);
+    }
+
+    private String serialSuffix(UserHandle u, boolean main) {
+        return main ? "" : "#" + um.getSerialNumberForUser(u);
+    }
+
+    private void loadAppsNow() {
         new Thread(() -> {
-            PackageManager pm = getPackageManager();
-            Intent main = new Intent(Intent.ACTION_MAIN);
-            main.addCategory(Intent.CATEGORY_LAUNCHER);
-            List<ResolveInfo> infos = pm.queryIntentActivities(main, 0);
+            UserHandle me = android.os.Process.myUserHandle();
+            float density = getResources().getDisplayMetrics().density;
             List<App> list = new ArrayList<>();
-            for (ResolveInfo ri : infos) {
-                if (ri.activityInfo == null) continue;
-                if (getPackageName().equals(ri.activityInfo.packageName)) continue;
-                App a = new App();
-                a.label = String.valueOf(ri.loadLabel(pm));
-                a.cn = new ComponentName(ri.activityInfo.packageName, ri.activityInfo.name);
-                a.icon = ri.loadIcon(pm);
-                list.add(a);
+            List<App> scs = new ArrayList<>();
+            boolean work = false, scOk = false;
+            List<UserHandle> users;
+            try { users = um.getUserProfiles(); } catch (Exception e) { users = new ArrayList<>(); users.add(me); }
+            for (UserHandle u : users) {
+                boolean main = u.equals(me);
+                // Samsung puts Dual Messenger apps (like a 2nd WhatsApp) in profile 95-99
+                int uid = u.hashCode();
+                boolean personal = main || (uid >= 95 && uid <= 99);
+                List<LauncherActivityInfo> acts;
+                try { acts = la.getActivityList(null, u); } catch (Exception e) { continue; }
+                for (LauncherActivityInfo ai : acts) {
+                    if (main && getPackageName().equals(ai.getComponentName().getPackageName())) continue;
+                    App a = new App();
+                    a.label = String.valueOf(ai.getLabel());
+                    a.cn = ai.getComponentName();
+                    a.pkg = a.cn.getPackageName();
+                    a.user = u;
+                    a.main = main;
+                    a.personal = personal;
+                    try { a.icon = main ? ai.getIcon(0) : ai.getBadgedIcon(0); } catch (Exception e) { a.icon = null; }
+                    a.key = a.cn.flattenToString() + serialSuffix(u, main);
+                    if (!personal) work = true;
+                    list.add(a);
+                }
+                // Shortcuts pinned to Hush (only works while Hush is the home app)
+                try {
+                    if (la.hasShortcutHostPermission()) {
+                        LauncherApps.ShortcutQuery q = new LauncherApps.ShortcutQuery();
+                        q.setQueryFlags(LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED);
+                        List<ShortcutInfo> pinned = la.getShortcuts(q, u);
+                        if (pinned != null) for (ShortcutInfo si : pinned) {
+                            App a = new App();
+                            a.isShortcut = true;
+                            a.pkg = si.getPackage();
+                            a.shortcutId = si.getId();
+                            a.user = u;
+                            a.main = main;
+                            a.personal = personal;
+                            a.cn = si.getActivity();
+                            CharSequence l = si.getShortLabel();
+                            if (l == null) l = si.getLongLabel();
+                            a.label = l == null ? "" : l.toString();
+                            try { a.icon = la.getShortcutBadgedIconDrawable(si, (int) (density * 160)); } catch (Exception e) { a.icon = null; }
+                            a.key = "s:" + a.pkg + "/" + a.shortcutId + "#" + um.getSerialNumberForUser(u);
+                            scs.add(a);
+                        }
+                        scOk = true;
+                    }
+                } catch (Exception ignored) {}
             }
-            Collections.sort(list, (x, y) -> x.label.compareToIgnoreCase(y.label));
+            // A to Z, and your normal apps before their Work/Dual copies
+            Collections.sort(list, (x, y) -> {
+                int c = x.label.compareToIgnoreCase(y.label);
+                if (c != 0) return c;
+                return Boolean.compare(!x.main, !y.main);
+            });
+            final boolean fWork = work, fScOk = scOk;
             ui.post(() -> {
                 apps.clear();
                 sorted.clear();
+                shortcuts.clear();
                 for (App a : list) apps.put(a.key(), a);
+                for (App a : scs) apps.put(a.key(), a);
                 sorted.addAll(list);
+                shortcuts.addAll(scs);
+                hasWork = fWork;
+                shortcutsLoaded = fScOk;
                 loaded = true;
                 if (!prefs.contains("layout")) seedLayout();
+                placePendingShortcuts();
                 normalize();
                 saveLayout();
                 renderAll();
@@ -381,8 +537,25 @@ public class MainActivity extends Activity {
 
     private String keyForPkg(String pkg) {
         if (pkg == null) return null;
-        for (App a : sorted) if (a.cn.getPackageName().equals(pkg)) return a.key();
+        for (App a : sorted) if (a.main && a.cn.getPackageName().equals(pkg)) return a.key();
         return null;
+    }
+
+    /** Shortcuts added from other apps (Chrome "Add to home screen") go to the first free spot. */
+    private void placePendingShortcuts() {
+        Set<String> pend = getSet("pendingShortcuts");
+        if (pend.isEmpty() || !shortcutsLoaded) return;
+        Set<String> left = new HashSet<>();
+        for (String k : pend) {
+            if (!apps.containsKey(k)) { left.add(k); continue; }
+            boolean already = false;
+            for (Item it : items) if (k.equals(it.key) || it.apps.contains(k)) { already = true; break; }
+            if (already) continue;
+            int[] pos = firstEmpty();
+            items.add(Item.app(k, pos[0], pos[1], pos[2]));
+            toast(apps.get(k).label + " added to Home");
+        }
+        putSet("pendingShortcuts", left);
     }
 
     /** First-run layout, like a fresh Samsung: dock basics + a Google folder. */
@@ -418,26 +591,42 @@ public class MainActivity extends Activity {
     }
 
     private void launch(App a, View from) {
-        Intent i = new Intent(Intent.ACTION_MAIN);
-        i.addCategory(Intent.CATEGORY_LAUNCHER);
-        i.setComponent(a.cn);
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
         Bundle opts = null;
+        Rect bounds = null;
         try {
-            if (from != null && from.getWidth() > 0)
+            if (from != null && from.getWidth() > 0) {
                 opts = ActivityOptions.makeClipRevealAnimation(from, 0, 0, from.getWidth(), from.getHeight()).toBundle();
+                int[] loc = new int[2];
+                from.getLocationOnScreen(loc);
+                bounds = new Rect(loc[0], loc[1], loc[0] + from.getWidth(), loc[1] + from.getHeight());
+            }
         } catch (Exception ignored) {}
         try {
-            startActivity(i, opts);
+            if (a.isShortcut) la.startShortcut(a.pkg, a.shortcutId, bounds, opts, a.user);
+            else la.startMainActivity(a.cn, a.user, bounds, opts);
         } catch (Exception e) {
-            toast("Couldn't open " + a.label);
+            // Fallback for the normal profile
+            try {
+                Intent i = new Intent(Intent.ACTION_MAIN);
+                i.addCategory(Intent.CATEGORY_LAUNCHER);
+                i.setComponent(a.cn);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                startActivity(i, opts);
+            } catch (Exception e2) {
+                toast("Couldn't open " + a.label);
+            }
         }
     }
 
     private void appInfo(App a) {
         try {
-            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.parse("package:" + a.cn.getPackageName()));
+            if (a.cn != null && a.user != null) {
+                la.startAppDetailsActivity(a.cn, a.user, null, null);
+                return;
+            }
+        } catch (Exception ignored) {}
+        try {
+            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + a.pkg));
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(i);
         } catch (Exception ignored) {}
@@ -502,6 +691,7 @@ public class MainActivity extends Activity {
         editBar.addView(editButton("Wallpapers", this::openWallpaper));
         editBar.addView(editButton("Add page", this::addPage));
         editBar.addView(editButton("Delete page", this::deletePage));
+        editBar.addView(editButton("Widgets", this::widgetPicker));
         editBar.addView(editButton("Settings", this::settingsMenu));
         editBar.setVisibility(View.GONE);
         root.addView(editBar, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
@@ -545,6 +735,16 @@ public class MainActivity extends Activity {
         drawerDots = new LinearLayout(this);
         drawerDots.setGravity(Gravity.CENTER);
         drawerContent.addView(drawerDots, new LinearLayout.LayoutParams(-1, dp(28)));
+
+        // Personal / Work tabs (only shown if you have Work apps), like Samsung
+        tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        tabPersonal = tabLabel("Personal", 0);
+        tabWork = tabLabel("Work", 1);
+        tabRow.addView(tabPersonal, new LinearLayout.LayoutParams(0, -2, 1f));
+        tabRow.addView(tabWork, new LinearLayout.LayoutParams(0, -2, 1f));
+        tabRow.setVisibility(View.GONE);
+        drawerContent.addView(tabRow, new LinearLayout.LayoutParams(-1, -2));
 
         drawerLayer.addView(drawerContent, new FrameLayout.LayoutParams(-1, -1));
         drawerLayer.setVisibility(View.GONE);
@@ -665,11 +865,20 @@ public class MainActivity extends Activity {
         int keep = homePager.getPage();
         homePager.removeAllViews();
         for (int p = 0; p < pages; p++) {
+            PageLayout page = new PageLayout(this, cols, rows);
             CellGrid g = new CellGrid(this, cols, rows);
             for (int r = 0; r < rows; r++)
                 for (int c = 0; c < cols; c++)
                     g.addView(makeSlot(p, r, c));
-            homePager.addView(g);
+            page.addView(g);
+            for (Item it : items) {
+                if (!it.isWidget() || it.page != p) continue;
+                View wv = widgetView(it);
+                if (wv == null) continue;
+                wv.setTag(new int[]{it.row, it.col, it.spanX, it.spanY});
+                page.addView(wv);
+            }
+            homePager.addView(page);
         }
         dock.setGrid(dockCols, 1);
         dock.removeAllViews();
@@ -713,18 +922,49 @@ public class MainActivity extends Activity {
         return v;
     }
 
+    /** Apps on the current tab (Personal or Work), minus hidden ones. */
     private List<App> drawerApps() {
+        Set<String> hidden = getSet(KEY_HIDDEN);
+        List<App> out = new ArrayList<>();
+        for (App a : sorted)
+            if (!hidden.contains(a.key()) && (a.personal == (tab == 0))) out.add(a);
+        return out;
+    }
+
+    /** Every app on both tabs, for search. */
+    private List<App> allVisibleApps() {
         Set<String> hidden = getSet(KEY_HIDDEN);
         List<App> out = new ArrayList<>();
         for (App a : sorted) if (!hidden.contains(a.key())) out.add(a);
         return out;
     }
 
+    private void setTab(int t) {
+        tab = t;
+        drawerPager.setPage(0, false);
+        renderDrawer();
+    }
+
+    private void updateTabs() {
+        if (tabRow == null) return;
+        if (!hasWork) tab = 0;
+        tabRow.setVisibility(hasWork ? View.VISIBLE : View.GONE);
+        tabPersonal.setAlpha(tab == 0 ? 1f : 0.6f);
+        tabWork.setAlpha(tab == 1 ? 1f : 0.6f);
+        tabPersonal.setPaintFlags(tab == 0 ? tabPersonal.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG
+                : tabPersonal.getPaintFlags() & ~Paint.UNDERLINE_TEXT_FLAG);
+        tabWork.setPaintFlags(tab == 1 ? tabWork.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG
+                : tabWork.getPaintFlags() & ~Paint.UNDERLINE_TEXT_FLAG);
+    }
+
     private void renderDrawer() {
         int keep = drawerPager.getPage();
         drawerPager.removeAllViews();
+        updateTabs();
         List<App> list = drawerApps();
         int per = drawerCols * drawerRows;
+        // Your copied Samsung order is for the Personal tab; Work is A to Z
+        List<Item> drawerItems = tab == 0 ? this.drawerItems : new ArrayList<>();
 
         // What goes in each cell (cell number = page * per + row * cols + col)
         Map<Integer, Item> placed = new HashMap<>();
@@ -811,7 +1051,7 @@ public class MainActivity extends Activity {
         searchGrid.removeAllViews();
         Set<String> inv = getSet(KEY_INVISIBLE);
         int max = drawerCols * drawerRows, n = 0;
-        for (App a : drawerApps()) {
+        for (App a : allVisibleApps()) {
             if (n >= max) break;
             if (inv.contains(a.key())) continue; // invisible apps never show in search
             if (!a.label.toLowerCase(Locale.getDefault()).contains(q)) continue;
@@ -950,6 +1190,19 @@ public class MainActivity extends Activity {
     }
 
     private void handleDrop(DragInfo di, int page, int row, int col) {
+        // Moving a widget: needs a free block of cells, never the bottom bar
+        if (di.item != null && di.item.isWidget()) {
+            Item w = di.item;
+            if (page == Item.DOCK) return;
+            int r = Math.min(row, rows - w.spanY), c = Math.min(col, cols - w.spanX);
+            if (!rectFree(page, r, c, w.spanX, w.spanY, w)) { toast("Not enough space there"); return; }
+            w.page = page; w.row = r; w.col = c;
+            saveLayout();
+            ui.post(this::renderHome);
+            return;
+        }
+        Item cover = page == Item.DOCK ? null : occupant(page, row, col);
+        if (cover != null && cover.isWidget()) return; // a widget is in the way
         Item target = itemAt(page, row, col);
         if (di.item != null) {
             Item m = di.item;
@@ -1366,12 +1619,222 @@ public class MainActivity extends Activity {
         int bar = spec.indexOf('|');
         if (bar >= 0) { label = spec.substring(0, bar).trim(); pkg = spec.substring(bar + 1).trim(); }
         if (pkg != null && !pkg.isEmpty()) {
-            for (App a : sorted) if (a.cn.getPackageName().equals(pkg)) return a.key();
+            for (App a : sorted) if (a.main && a.pkg.equals(pkg)) return a.key();
         }
-        for (App a : sorted) if (a.label.equalsIgnoreCase(label)) return a.key();
+        for (App a : sorted) if (a.main && a.label.equalsIgnoreCase(label)) return a.key();
+        for (App a : shortcuts) if (a.label.equalsIgnoreCase(label)) return a.key();
         String low = label.toLowerCase(Locale.getDefault());
-        for (App a : sorted) if (a.label.toLowerCase(Locale.getDefault()).startsWith(low)) return a.key();
+        for (App a : sorted) if (a.main && a.label.toLowerCase(Locale.getDefault()).startsWith(low)) return a.key();
         return null;
+    }
+
+    // =====================================================================
+    // Tabs, widgets
+    // =====================================================================
+
+    private TextView tabLabel(String text, int which) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(0, dp(10), 0, dp(10));
+        t.setOnClickListener(v -> setTab(which));
+        return t;
+    }
+
+    private View widgetView(Item it) {
+        AppWidgetProviderInfo info;
+        try { info = awm.getAppWidgetInfo(it.widgetId); } catch (Exception e) { return null; }
+        if (info == null) return null;
+        View v;
+        try { v = host.createView(this, it.widgetId, info); } catch (Exception e) { return null; }
+        if (v instanceof HushWidgetView) {
+            ((HushWidgetView) v).handler = new HushWidgetView.Handler() {
+                @Override public void onLongPress(HushWidgetView w) { widgetMenu(w, it); }
+                @Override public void onDragOut(HushWidgetView w) {
+                    if (widgetPopup != null) { widgetPopup.dismiss(); widgetPopup = null; }
+                    DragInfo di = new DragInfo();
+                    di.item = it;
+                    startDrag(w, di);
+                }
+            };
+        }
+        return v;
+    }
+
+    private void widgetMenu(View anchor, Item it) {
+        PopupMenu pm = new PopupMenu(this, anchor);
+        Menu m = pm.getMenu();
+        m.add(0, 1, 0, "Resize");
+        m.add(0, 2, 0, "Remove widget");
+        pm.setOnMenuItemClickListener(mi -> {
+            if (mi.getItemId() == 1) resizeWidget(it);
+            else {
+                try { host.deleteAppWidgetId(it.widgetId); } catch (Exception ignored) {}
+                items.remove(it);
+                saveLayout();
+                renderHome();
+            }
+            return true;
+        });
+        pm.show();
+        widgetPopup = pm;
+    }
+
+    private void resizeWidget(Item it) {
+        String[] opts = {"Wider", "Narrower", "Taller", "Shorter"};
+        new AlertDialog.Builder(this)
+                .setTitle("Resize widget (" + it.spanX + " x " + it.spanY + ")")
+                .setItems(opts, (d, w) -> {
+                    int sx = it.spanX + (w == 0 ? 1 : w == 1 ? -1 : 0);
+                    int sy = it.spanY + (w == 2 ? 1 : w == 3 ? -1 : 0);
+                    if (sx < 1 || sy < 1 || !rectFree(it.page, it.row, it.col, sx, sy, it)) {
+                        toast("Not enough space");
+                    } else {
+                        it.spanX = sx;
+                        it.spanY = sy;
+                        saveLayout();
+                        renderHome();
+                    }
+                    resizeWidget(it); // keep the menu open for more changes
+                })
+                .setNegativeButton("Done", null)
+                .show();
+    }
+
+    /** How many cells a widget needs. */
+    private int[] spans(AppWidgetProviderInfo info) {
+        int cw = Math.max(1, homePager.getWidth() / cols), ch = Math.max(1, homePager.getHeight() / rows);
+        int sx = 0, sy = 0;
+        if (Build.VERSION.SDK_INT >= 31) { sx = info.targetCellWidth; sy = info.targetCellHeight; }
+        if (sx <= 0) sx = (int) Math.ceil(info.minWidth / (double) cw);
+        if (sy <= 0) sy = (int) Math.ceil(info.minHeight / (double) ch);
+        return new int[]{Math.max(1, Math.min(sx, cols)), Math.max(1, Math.min(sy, rows))};
+    }
+
+    private String appLabel(String pkg) {
+        try {
+            PackageManager pm = getPackageManager();
+            return String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+        } catch (Exception e) {
+            return pkg;
+        }
+    }
+
+    /** List of every widget on the tablet, with its icon, like Samsung's widget list. */
+    private void widgetPicker() {
+        List<AppWidgetProviderInfo> list = new ArrayList<>();
+        try {
+            for (UserHandle u : um.getUserProfiles()) list.addAll(awm.getInstalledProvidersForProfile(u));
+        } catch (Exception e) {
+            list.addAll(awm.getInstalledProviders());
+        }
+        PackageManager pm = getPackageManager();
+        List<String> names = new ArrayList<>();
+        Map<AppWidgetProviderInfo, String> nameOf = new HashMap<>();
+        for (AppWidgetProviderInfo info : list) {
+            int[] s = spans(info);
+            String n = appLabel(info.provider.getPackageName()) + "  ·  " + info.loadLabel(pm)
+                    + "  (" + s[0] + " x " + s[1] + ")";
+            nameOf.put(info, n);
+        }
+        Collections.sort(list, (a, b) -> nameOf.get(a).compareToIgnoreCase(nameOf.get(b)));
+        for (AppWidgetProviderInfo info : list) names.add(nameOf.get(info));
+        if (list.isEmpty()) { toast("No widgets found"); return; }
+
+        int density = getResources().getDisplayMetrics().densityDpi;
+        BaseAdapter adapter = new BaseAdapter() {
+            @Override public int getCount() { return list.size(); }
+            @Override public Object getItem(int p) { return list.get(p); }
+            @Override public long getItemId(int p) { return p; }
+            @Override public View getView(int p, View convert, ViewGroup parent) {
+                LinearLayout row = new LinearLayout(MainActivity.this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(20), dp(10), dp(20), dp(10));
+                ImageView iv = new ImageView(MainActivity.this);
+                try { iv.setImageDrawable(list.get(p).loadIcon(MainActivity.this, density)); } catch (Exception ignored) {}
+                row.addView(iv, new LinearLayout.LayoutParams(dp(40), dp(40)));
+                TextView t = new TextView(MainActivity.this);
+                t.setText(names.get(p));
+                t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                t.setPadding(dp(16), 0, 0, 0);
+                row.addView(t, new LinearLayout.LayoutParams(-1, -2));
+                return row;
+            }
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("Widgets")
+                .setAdapter(adapter, (d, w) -> addWidget(list.get(w)))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void addWidget(AppWidgetProviderInfo info) {
+        int id;
+        try { id = host.allocateAppWidgetId(); } catch (Exception e) { toast("Couldn't add that widget"); return; }
+        pendingWidgetId = id;
+        pendingInfo = info;
+        boolean ok;
+        try { ok = awm.bindAppWidgetIdIfAllowed(id, info.getProfile(), info.provider, null); } catch (Exception e) { ok = false; }
+        if (ok) {
+            configureOrPlace();
+            return;
+        }
+        // Android asks you once to let Hush add widgets
+        Intent i = new Intent(AppWidgetManager.ACTION_APPWIDGET_BIND);
+        i.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id);
+        i.putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider);
+        i.putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER_PROFILE, info.getProfile());
+        try {
+            startActivityForResult(i, REQ_BIND);
+        } catch (Exception e) {
+            cancelPendingWidget();
+            toast("Couldn't add that widget");
+        }
+    }
+
+    private void configureOrPlace() {
+        if (pendingInfo != null && pendingInfo.configure != null) {
+            try {
+                host.startAppWidgetConfigureActivityForResult(this, pendingWidgetId, 0, REQ_CONFIG, null);
+                return;
+            } catch (Exception ignored) {}
+        }
+        placeWidget();
+    }
+
+    private void placeWidget() {
+        if (pendingWidgetId < 0 || pendingInfo == null) return;
+        int[] s = spans(pendingInfo);
+        int[] pos = findSpace(s[0], s[1], homePager.getPage());
+        items.add(Item.widget(pendingWidgetId, pos[0], pos[1], pos[2], s[0], s[1]));
+        pendingWidgetId = -1;
+        pendingInfo = null;
+        if (editMode) exitEditMode();
+        saveLayout();
+        renderHome();
+        homePager.setPage(pos[0], true);
+        toast("Widget added. Long-press it to move, resize or remove.");
+    }
+
+    private void cancelPendingWidget() {
+        if (pendingWidgetId >= 0) {
+            try { host.deleteAppWidgetId(pendingWidgetId); } catch (Exception ignored) {}
+        }
+        pendingWidgetId = -1;
+        pendingInfo = null;
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req == REQ_BIND) {
+            if (res == RESULT_OK) configureOrPlace(); else cancelPendingWidget();
+        } else if (req == REQ_CONFIG) {
+            if (res == RESULT_OK) placeWidget(); else cancelPendingWidget();
+        }
     }
 
     private void parseEntry(org.json.JSONObject x, int page, int row, int col,
@@ -1602,6 +2065,7 @@ public class MainActivity extends Activity {
         Set<String> hidden = getSet(KEY_HIDDEN), inv = getSet(KEY_INVISIBLE);
         List<App> list = new ArrayList<>();
         for (App a : sorted) if (hidden.contains(a.key()) || inv.contains(a.key())) list.add(a);
+        for (App a : shortcuts) if (hidden.contains(a.key()) || inv.contains(a.key())) list.add(a);
         AlertDialog.Builder b = new AlertDialog.Builder(this)
                 .setTitle("Hidden & invisible apps")
                 .setNegativeButton("Close", null);

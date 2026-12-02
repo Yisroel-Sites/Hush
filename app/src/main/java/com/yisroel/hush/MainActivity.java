@@ -98,7 +98,9 @@ public class MainActivity extends Activity {
     private boolean loaded, pinPrompted, inFront;
 
     private final List<Item> items = new ArrayList<>();
-    private int cols, rows, pages, dockCols, homePage;
+    /** Custom Apps-screen order copied from Samsung. Empty = A to Z. */
+    private final List<Item> drawerItems = new ArrayList<>();
+    private int cols, rows, pages, dockCols, homePage, drawerCols, drawerRows;
     private static final String LAYOUT_URL =
             "https://raw.githubusercontent.com/Yisroel-Sites/Hush/main/layout.json";
     private boolean tablet;
@@ -247,7 +249,17 @@ public class MainActivity extends Activity {
         pages = Math.max(1, prefs.getInt("pages", 1));
         dockCols = prefs.getInt("dockCols", cols);
         homePage = prefs.getInt("homePage", 0);
+        drawerCols = prefs.getInt("drawerCols", cols);
+        drawerRows = prefs.getInt("drawerRows", rows);
         items.clear();
+        drawerItems.clear();
+        try {
+            String d = prefs.getString("drawerLayout", null);
+            if (d != null) {
+                JSONArray a = new JSONArray(d);
+                for (int i = 0; i < a.length(); i++) drawerItems.add(Item.fromJson(a.getJSONObject(i)));
+            }
+        } catch (Exception ignored) {}
         String s = prefs.getString("layout", null);
         if (s == null) return;
         try {
@@ -258,16 +270,21 @@ public class MainActivity extends Activity {
 
     private void saveLayout() {
         JSONArray a = new JSONArray();
+        JSONArray d = new JSONArray();
         try {
             for (Item it : items) a.put(it.toJson());
+            for (Item it : drawerItems) d.put(it.toJson());
         } catch (Exception ignored) {}
         prefs.edit()
                 .putString("layout", a.toString())
+                .putString("drawerLayout", d.toString())
                 .putInt("pages", pages)
                 .putInt("cols", cols)
                 .putInt("rows", rows)
                 .putInt("dockCols", dockCols)
                 .putInt("homePage", homePage)
+                .putInt("drawerCols", drawerCols)
+                .putInt("drawerRows", drawerRows)
                 .apply();
     }
 
@@ -287,6 +304,11 @@ public class MainActivity extends Activity {
 
     /** Drops uninstalled/hidden apps and tidies folders (1 app = no folder). */
     private void normalize() {
+        normalize(items);
+        normalize(drawerItems);
+    }
+
+    private void normalize(List<Item> items) {
         Set<String> hidden = getSet(KEY_HIDDEN);
         for (Item it : new ArrayList<>(items)) {
             if (it.folder) {
@@ -702,20 +724,64 @@ public class MainActivity extends Activity {
         int keep = drawerPager.getPage();
         drawerPager.removeAllViews();
         List<App> list = drawerApps();
-        int per = cols * rows;
-        int n = Math.max(1, (list.size() + per - 1) / per);
+        int per = drawerCols * drawerRows;
+
+        // What goes in each cell (cell number = page * per + row * cols + col)
+        Map<Integer, Item> placed = new HashMap<>();
+        Map<Integer, App> loose = new HashMap<>();
+        Set<String> listed = new HashSet<>();
+        int last = -1;
+        for (Item it : drawerItems) {
+            if (it.row >= drawerRows || it.col >= drawerCols || it.page < 0) continue;
+            int idx = it.page * per + it.row * drawerCols + it.col;
+            placed.put(idx, it);
+            last = Math.max(last, idx);
+            if (it.folder) listed.addAll(it.apps); else listed.add(it.key);
+        }
+        // Apps not in the copied layout (or all apps, if none) go at the end, A to Z
+        int idx = last + 1;
+        for (App a : list) {
+            if (listed.contains(a.key())) continue;
+            while (placed.containsKey(idx)) idx++;
+            loose.put(idx, a);
+            last = Math.max(last, idx);
+            idx++;
+        }
+
+        int n = Math.max(1, last / per + 1);
         for (int p = 0; p < n; p++) {
-            CellGrid g = new CellGrid(this, cols, rows);
+            CellGrid g = new CellGrid(this, drawerCols, drawerRows);
             for (int i = 0; i < per; i++) {
                 FrameLayout slot = new FrameLayout(this);
-                int idx = p * per + i;
-                if (idx < list.size()) slot.addView(drawerIcon(list.get(idx), true), centered());
+                int cell = p * per + i;
+                Item it = placed.get(cell);
+                View v = null;
+                if (it != null) {
+                    if (it.folder) v = drawerFolderView(it);
+                    else if (apps.get(it.key) != null) v = drawerIcon(apps.get(it.key), true);
+                } else if (loose.containsKey(cell)) {
+                    v = drawerIcon(loose.get(cell), true);
+                }
+                if (v != null) slot.addView(v, centered());
                 g.addView(slot);
             }
             drawerPager.addView(g);
         }
         drawerPager.setPage(Math.min(keep, n - 1), false);
         renderSearch();
+    }
+
+    private View drawerFolderView(Item f) {
+        View v = iconView(folderIcon(f), f.name, false, true);
+        v.setOnClickListener(x -> openFolder(f));
+        attachPress(v, false, x -> {
+            PopupMenu pm = new PopupMenu(this, x);
+            pm.getMenu().add(0, 1, 0, "Rename");
+            pm.setOnMenuItemClickListener(mi -> { renameFolder(f); return true; });
+            pm.show();
+            return pm;
+        }, null, null);
+        return v;
     }
 
     private View drawerIcon(App a, boolean allowInvisible) {
@@ -741,10 +807,10 @@ public class MainActivity extends Activity {
             drawerDots.setVisibility(View.VISIBLE);
             return;
         }
-        searchGrid.setGrid(cols, rows);
+        searchGrid.setGrid(drawerCols, drawerRows);
         searchGrid.removeAllViews();
         Set<String> inv = getSet(KEY_INVISIBLE);
-        int max = cols * rows, n = 0;
+        int max = drawerCols * drawerRows, n = 0;
         for (App a : drawerApps()) {
             if (n >= max) break;
             if (inv.contains(a.key())) continue; // invisible apps never show in search
@@ -778,7 +844,7 @@ public class MainActivity extends Activity {
                     pendingPin[0] = false;
                     break;
                 case MotionEvent.ACTION_MOVE:
-                    if (armed[0] && Math.hypot(e.getRawX() - down[0], e.getRawY() - down[1]) > slop * 2) {
+                    if (armed[0] && info != null && Math.hypot(e.getRawX() - down[0], e.getRawY() - down[1]) > slop * 2) {
                         armed[0] = false;
                         pendingPin[0] = false;
                         if (pm[0] != null) { pm[0].dismiss(); pm[0] = null; }
@@ -1074,7 +1140,7 @@ public class MainActivity extends Activity {
                 .setPositiveButton("Done", (d, w) -> {
                     f.name = e.getText().toString().trim();
                     saveLayout();
-                    renderHome();
+                    renderAll();
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -1144,7 +1210,7 @@ public class MainActivity extends Activity {
         folderLayer.setVisibility(View.GONE);
         folderLayer.removeAllViews();
         saveLayout();
-        if (dragging == null) renderHome();
+        if (dragging == null) renderAll();
     }
 
     // =====================================================================
@@ -1360,18 +1426,36 @@ public class MainActivity extends Activity {
                     parseEntry(x, Item.DOCK, 0, i, out, missing);
                 }
             }
+            // Apps screen (swipe up), optional
+            List<Item> drawerOut = new ArrayList<>();
+            org.json.JSONObject ap = o.optJSONObject("apps");
+            if (ap != null) {
+                JSONArray apg = ap.getJSONArray("pages");
+                for (int p = 0; p < apg.length(); p++) {
+                    JSONArray entries = apg.getJSONArray(p);
+                    for (int i = 0; i < entries.length(); i++) {
+                        org.json.JSONObject x = entries.getJSONObject(i);
+                        parseEntry(x, p, x.getInt("r"), x.getInt("c"), drawerOut, missing);
+                    }
+                }
+            }
             cols = o.optInt("cols", cols);
             rows = o.optInt("rows", rows);
             dockCols = Math.max(o.optInt("dockCols", Math.max(cols, dockN)), 1);
+            drawerCols = ap != null ? ap.optInt("cols", cols) : cols;
+            drawerRows = ap != null ? ap.optInt("rows", rows) : rows;
             pages = Math.max(1, pg.length());
             homePage = Math.max(0, Math.min(o.optInt("home", 0), pages - 1));
             items.clear();
             items.addAll(out);
+            drawerItems.clear();
+            drawerItems.addAll(drawerOut);
             normalize();
             saveLayout();
             renderAll();
             homePager.setPage(homePage, false);
-            String msg = "Placed " + out.size() + " apps and folders.";
+            String msg = "Placed " + out.size() + " items on Home"
+                    + (ap != null ? " and " + drawerOut.size() + " on the Apps screen." : ".");
             if (!missing.isEmpty()) msg += "\n\nCouldn't find: " + TextUtils.join(", ", missing);
             new AlertDialog.Builder(this)
                     .setTitle("Layout copied")
@@ -1405,6 +1489,7 @@ public class MainActivity extends Activity {
     private void applyGrid(int c, int r) {
         cols = c;
         rows = r;
+        if (drawerItems.isEmpty()) { drawerCols = c; drawerRows = r; }
         List<Item> overflow = new ArrayList<>();
         for (Item it : items) {
             if (it.page == Item.DOCK) { if (it.col >= dockCols) overflow.add(it); }

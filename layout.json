@@ -1,0 +1,100 @@
+{
+  "cols": 6,
+  "rows": 5,
+  "home": 0,
+  "dockCols": 4,
+  "pages": [
+    [
+      {"r": 1, "c": 1, "app": "TW Studios"},
+      {"r": 1, "c": 4, "app": "YW Financial"},
+      {"r": 4, "c": 1, "app": "CallQuota"},
+      {"r": 4, "c": 2, "app": "WhatsApp"},
+      {"r": 4, "c": 3, "app": "Outlook"},
+      {"r": 4, "c": 5, "folder": "Google", "apps": ["Google", "Gmail", "Maps", "Play Store"]}
+    ]
+  ],
+  "dock": ["My Files", "Gallery", "Camera", "Settings"],
+  "apps": {
+    "cols": 6,
+    "rows": 5,
+    "pages": [
+      [
+        {"r": 0, "c": 0, "folder": "Google", "apps": ["Google", "Gmail", "Photos", "Maps", "Wallet", "Chat", "Voice", "Play Store", "Assistant"]},
+        {"r": 0, "c": 1, "folder": "Microsoft", "apps": ["OneDrive", "Outlook"]},
+        {"r": 0, "c": 2, "app": "Trello"},
+        {"r": 0, "c": 3, "folder": "Samsung", "apps": ["My Files", "Store"]},
+        {"r": 0, "c": 4, "app": "Calculator"},
+        {"r": 0, "c": 5, "app": "Camera"},
+        {"r": 1, "c": 0, "app": "Gallery"},
+        {"r": 1, "c": 1, "app": "Waze"},
+        {"r": 1, "c": 2, "app": "Phone"},
+        {"r": 1, "c": 3, "app": "Truecaller"},
+        {"r": 1, "c": 4, "app": "MyHyundai"},
+        {"r": 1, "c": 5, "app": "Settings"},
+        {"r": 2, "c": 0, "app": "HebDate"},
+        {"r": 2, "c": 1, "app": "Contacts"},
+        {"r": 2, "c": 2, "app": "LinkedIn"}
+      ],
+      [
+        {"r": 0, "c": 0, "app": "Messages"},
+        {"r": 0, "c": 1, "app": "Lyft"},
+        {"r": 0, "c": 2, "app": "Files"},
+        {"r": 0, "c": 3, "app": "Meet"},
+        {"r": 0, "c": 4, "app": "Uber"},
+        {"r": 0, "c": 5, "app": "CapCut"},
+        {"r": 1, "c": 0, "app": "Calendar"},
+        {"r": 1, "c": 1, "app": "Uber Eats"},
+        {"r": 1, "c": 2, "app": "Ivelt"},
+        {"r": 1, "c": 3, "folder": "AI", "apps": ["ChatGPT", "Grok", "Claude"]},
+        {"r": 1, "c": 4, "app": "Siddur Klilat Yofi"},
+        {"r": 1, "c": 5, "app": "Musicolet"},
+        {"r": 2, "c": 0, "app": "Docs"},
+        {"r": 2, "c": 1, "app": "Okta Verify"},
+        {"r": 2, "c": 2, "app": "AccuWeather"},
+        {"r": 2, "c": 3, "app": "Robinhood"},
+        {"r": 2, "c": 4, "folder": "Music 🎶", "apps": ["Spotify", "YT Music"]}
+      ],
+      [
+        {"r": 0, "c": 0, "app": "WhatsApp"},
+        {"r": 0, "c": 1, "app": "Lens"},
+        {"r": 0, "c": 2, "folder": "Banking", "apps": ["Chase", "Capital One", "Santander", "Citi Mobile"]},
+        {"r": 0, "c": 3, "app": "Notes"},
+        {"r": 0, "c": 4, "app": "Drive"},
+        {"r": 0, "c": 5, "app": "ColorNote"},
+        {"r": 1, "c": 0, "app": "Clock|com.google.android.deskclock"},
+        {"r": 1, "c": 1, "app": "Clock|com.sec.android.app.clockpackage"},
+        {"r": 1, "c": 2, "app": "Voice Recorder"},
+        {"r": 1, "c": 3, "app": "Gboard"},
+        {"r": 1, "c": 4, "app": "Shtreimel Weather"},
+        {"r": 1, "c": 5, "app": "Suno"},
+        {"r": 2, "c": 0, "app": "Tower War"},
+        {"r": 2, "c": 1, "app": "Gemini"}
+      ],
+      [
+        {"r": 0, "c": 0, "app": "Zoom"},
+        {"r": 0, "c": 1, "app": "Find Hub"},
+        {"r": 0, "c": 2, "folder": "", "apps": ["Muse", "Instinct"]},
+        {"r": 0, "c": 3, "app": "AliExpress"},
+        {"r": 0, "c": 4, "app": "SmartThings"},
+        {"r": 1, "c": 0, "folder": "My apps", "apps": ["CallQuota", "YW Financial", "TW Studios"]},
+        {"r": 1, "c": 1, "app": "SingMit"},
+        {"r": 1, "c": 2, "app": "YT Studio"},
+        {"r": 1, "c": 3, "app": "Typefit"},
+        {"r": 1, "c": 4, "app": "Storiz"},
+        {"r": 1, "c": 5, "app": "Claude Duet"},
+        {"r": 2, "c": 0, "app": "Bobov Friends"},
+        {"r": 2, "c": 1, "app": "Sled Surfers"},
+        {"r": 2, "c": 2, "app": "Subway Surf"},
+        {"r": 2, "c": 3, "app": "Latch"},
+        {"r": 2, "c": 4, "app": "Browser"},
+        {"r": 2, "c": 5, "app": "Chrome"},
+        {"r": 3, "c": 0, "app": "Hulu"},
+        {"r": 3, "c": 1, "app": "Instagram"},
+        {"r": 3, "c": 2, "app": "Kalshi"},
+        {"r": 3, "c": 3, "app": "Peacock"},
+        {"r": 3, "c": 4, "app": "X"},
+        {"r": 3, "c": 5, "app": "YouTube"}
+      ]
+    ]
+  }
+}
